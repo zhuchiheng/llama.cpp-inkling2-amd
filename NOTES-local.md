@@ -417,6 +417,54 @@ No regression from the change: with `GGML_CUDA_INK2_TRACE` unset, tg128 reads 87
 against 92 earlier in the day on the same binary, which is the machine (hours of heavy runs, desktop VRAM), not the
 line of code: a `GGML_CUDA_INK2_TRACE` read and an early return per graph launch at most.
 
+## The 288 small f32 products, priced (2026-11-29)
+
+The graph-on profile puts `MUL_MAT f32` at 10.4 % of prefill (288 launches, 105 us each, 30.2 ms of a 289 ms graph).
+`GGML_CUDA_INK2_SEQ` dumps every node, so the group splits exactly:
+
+| kind | calls | shape | FLOPs each | written each |
+|---|---:|---|---:|---:|
+| rel-bias product `attn_rel_bias x Rcur` | 48 | [17,1025] x [17,12288] | 428 MFLOP | **50 MB** |
+| router `ffn_gate_inp` | 48 | [2304,128] x [2304,512] | 302 MFLOP | 0.26 MB |
+| `loop_{v,attn,mlp}_down` | 72 | [4608,64] x [4608,512] | 302 MFLOP | 0.13 MB |
+| `loop_{k,v,mlp}_forget`, `loop_k_down` | 120 | [64,2304] x [64,512] | 151 MFLOP | 4.7 MB |
+
+Roughly 75 GFLOP in 30.2 ms, i.e. **2.5 TFLOPS, 2 % of the card**. Every kind costs ~105 us per call: no outlier, the
+whole group is the skinny-GEMM path (K or N of 17, 64 or 128).
+
+The idea of removing the 48 tables by routing prefill through the far path was **wrong**: the far path builds the same
+product itself (`rel_far = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur)`,
+`src/models/inkling2.cpp:809`). A diagnostic added to `use_far` printed nothing at 1536-token ubatches, so the far path
+is already what runs during prefill; the table is its input, not a fallback. What the far path saves is the full
+`n_kv x n_tokens x n_head` mask, not this product.
+
+What is left to win here: a K=17 product whose result is 50 MB is write-bound, so folding it into the far kernel
+(17 multiplies per output element instead of a 50 MB round trip) would recover about 5 ms of the 289 ms graph, 1.7 %.
+Fusing the 104 loop controllers or the 48 routers at 2.5 TFLOPS is another few percent. Neither is the 28 % the MoE
+matmul holds or the 15.6 % of the banded attention.
+
+## The stock sparse flash attention cannot be reused for this model (2026-11-29)
+
+The fork ships a sparse flash attention ("finite mask entries as a sparse K/V set", `ggml_flash_attn_ext_set_n_kv_max`,
+`ggml/include/ggml.h:2302`, with `ggml_top_k_mask` building such a mask), and it reads only the selected K/V rows, so it
+looked like the cheap way to run a page selection. Two things rule it out, and both were checked rather than assumed:
+
+1. **It is compiled for four shapes only** (`ggml/src/ggml-cuda/fattn-mma-f16.cuh:2107`): DKQ/DV 512/512 with
+   ncols1 1 and ncols2 8, 576/512 with 1/16, 256/256 with 1/8 and 256/256 with 8/8. Inkling 2 uses head size 128
+   (`use_far` accepts only 64 or 128), so `ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse` is false and the kernel
+   would take the `NO_DEVICE_CODE` branch: no code to run.
+2. **This model does not use that op at all.** The far mode of its attention is `GGML_OP_FLASH_ATTN_EXT_BANDED`
+   (`ggml/src/ggml-cuda/fattn-banded.cu`, 1,147 lines), a kernel of this branch with no sparse or KV-index support.
+
+So a page selection here is not "write a selector and pass a mask": it is a selector (about 150 lines) plus sparse
+support inside the banded kernel plus the page buffer and the graph wiring, roughly 400 to 500 lines, and the 64-key
+MMA tiles of that kernel (`fattn_banded_mma_bk = 64`) happen to match the 64-position pages, so the row base is what
+changes rather than the loop structure. That is a medium project, not the cheap one this file first recorded.
+
+The conclusion on sparse attention itself does not change: the reach measurement (a needle 141k tokens back inside a
+150k prompt is still answered) shows there is no range where the model cannot see, so every page budget trades recall
+for speed.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
