@@ -1,3 +1,89 @@
+> **本机实测配置（zhuchiheng）** —— 下面这段是本机（Windows + Radeon RX 7900 XTX 外接、HIP SDK 6.4）
+> 在 2026-11-26 的实测结论，其余部分为上游原文。改动仅在 README，源码未作任何修改。
+>
+> ## 构建
+>
+> ```bat
+> set GPU_TARGETS=gfx1100
+> scripts\inkling2-amd\build-hip.cmd build-hip
+> ```
+>
+> HIP SDK 6.4（上游按 7.2 测的），约 9 分钟。产物在 `build-hip\bin`。
+>
+> ## 用的文件
+>
+> | 用途 | 文件 | 字节 | gguf arch |
+> |---|---|---|---|
+> | 模型 | `Inkling-2-Mini-UD-Q4_K_XL-old.gguf`（unsloth/Inkling-2-Mini-GGUF 的 `Old_Support/`） | 17,629,759,456 | `inkling2` |
+> | drafter（推荐） | `dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf`（maternion/Inkling-2-Mini-DFlash2-GGUF） | 537,695,136 | `dflash` |
+> | drafter（旧） | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | 402,278,560 | `dflash` |
+> | 视觉 | `mmproj-Inkling-2-Mini-Q8_0.gguf`（ggml-org/Inkling-2-Mini-GGUF） | 345,899,000 | `clip` |
+>
+> ## 算力基线（`llama-bench`）
+>
+> ```bat
+> build-hip\bin\llama-bench.exe -m <model> -dev ROCm0 -ngl 99 -fa 1 -p 512,2048 -n 128 -r 2
+> ```
+>
+> pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s。
+>
+> ## 本机最佳配置：160.7 tok/s（DFlash2）
+>
+> 单 slot，counting prompt（1200 token，thinking off）。writing 随**接受率**大幅波动，引用时请连接受率一起写。
+>
+> | drafter | ctx | KV | **writing** | 接受率 | mean len |
+> |---|---|---|---|---|---|
+> | **DFlash2** | 32768 | f16 | **155.5 / 158.6 / 168.1**（三次） | **78.9%** | **4.85** |
+> | DSpark | 32768 | f16 | 134.0 | 66.8% | 2.61 |
+> | 无 drafter | — | — | 88–93 | — | — |
+>
+> 三条 DFlash2 峰值的命令行（`start.bat` 已按上下文自动选 KV 与 ubatch）：
+>
+> ```bat
+> llama-server -m <model> -dev ROCm0 -ngl 99 -fa 1 -c 32768 -np 1 -b 8192 -ub 2048 --jinja ^
+>   --no-reasoning-preserve -md <dflash2> -ngld 99 --spec-type draft-dflash2 ^
+>   --spec-draft-n-max 5 --spec-draft-n-ubatch 512 --mmproj <mmproj> ^
+>   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port 8080
+> ```
+>
+> - 131072 档：`-ctk q8_0 -ctv q8_0`，`--spec-draft-n-ubatch` 改 **256**
+> - 262144 档：`-ctk q8_0 -ctv q4_0`，`--spec-draft-n-ubatch 256`，并设 `INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`
+> - **`--spec-draft-n-ubatch` 从 131072 起必须是 256**：512 时 drafter 自己的缓存把 buffer 挤进共享内存，
+>   prompt 读取从 ~2900 掉到 ~77 tok/s，且**不报错**。
+>
+> DFlash2 需要本仓库的四处改动才能工作（`token_embd_norm` 的加载与应用、logits 裁到真实词表、selector softcap），
+> 缺任何一处都会加载失败或接受率为 0。详见 `NOTES-local.md` 顶部。
+>
+> ## 一键启动 / 一键关闭
+>
+> 上面的命令行已经封装好，用法：
+>
+> ```bat
+> scripts\inkling2-amd\start.bat                  :: 默认 ctx 65536，端口 8080
+> scripts\inkling2-amd\start.bat 131072 8081      :: 换上下文和端口
+> scripts\inkling2-amd\stop.bat                   :: 关闭
+> ```
+>
+> `start.bat` 会先校验二进制、模型、drafter 是否存在，用 `--list-devices` 确认 `ROCm0` 确实是 7900 XTX
+> （外接卡掉线时 `ROCm0` 会变成 780M 核显），检查端口占用，再轮询 `/health` 直到就绪。
+> 日志在 `run\llama-server.err.log`，可用 `INK_MODEL` / `INK_DRAFT` / `INK_CTX` / `INK_PORT` 覆盖默认值。
+>
+> 不开 drafter 时是 92.5 tok/s（llama-bench）/ 89.35（server，5281 prompt）。
+> **100+ 全部来自 DSpark drafter**，不是无 draft 的底子。
+>
+> ## 本机踩过的坑
+>
+> 1. **必须 `-dev ROCm0`**。这台机器的 Ryzen 780M 核显也被枚举成第二个设备，不钉死会把层摊到核显上。
+> 2. **别用 Vulkan 后端**。同一份代码编 Vulkan 版只有 **13.0 tok/s**（比 HIP 慢 7 倍、比 prefill 方向上的其他引擎差 9 倍），
+>    因为 banded flash attention 和 NVFP4 WMMA 只在 HIP/CUDA 路径上。用 `scripts\inkling2-amd\build-hip.cmd`。
+> 3. **只认老架构名 `inkling2` 的 GGUF**。`inkling2_loop` 的新文件会报
+>    `unknown model architecture: 'inkling2_loop'`，必须用 `Old_Support/` 那批。
+> 4. **外接卡掉线**。Windows 报 Code 45（`CM_PROB_PHANTOM`）时显卡从总线消失，重新插拔扩展坞即可；
+>    重插后设备枚举顺序可能变，用 `--list-devices` 或 `rocminfo` 确认再跑。
+> 5. `writing` 与接受率强相关（58.5% → 119、92.0% → 131、69.1% → 94），只报 tok/s 会被误读。
+
+---
+
 # Inkling 2 Mini on AMD Radeon (ROCm/HIP): about 3000 tok/s prompt reading and 110 tok/s writing on a 24 GB card
 
 Branch `inkling2-amd`. Measured on Radeon RX 7900 XTX, the first three rows with the h6-lbf16 file (details and method in
