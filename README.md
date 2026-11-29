@@ -759,6 +759,23 @@ and 88-112 tok/s. Quote the counting number only with that caveat.
 
 `llama-bench`, no drafter: pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s.
 
+### Adaptive draft width (opt-in)
+
+A fixed `--spec-draft-n-max` cannot be right for every content and depth. Measured here, width 7 against width 5 cost
+3.5 % of decode on prose at 2k depth and 8.2 % at 30k; a fixed 3 loses 17 % at 30k against 5. `INKLING2_ADAPT_WIDTH=1`
+starts a per-sequence controller that moves the width between 2 and `--spec-draft-n-max` from an EMA of the measured
+accept length.
+
+| setup | fixed n-max 5 | adaptive (cap 7) |
+|---|---:|---:|
+| 65536, F16 KV, prose ~2k | 111.6 | **121.1** (+8.5 %) |
+| 65536, F16 KV, prose ~30k | 94.7 | **103.3** (+9.1 %) |
+| 262144, q8_0 K + q4_0 V, prose ~30k | **86.7** | 77.8 (-10 %) |
+
+It wins over an F16 KV cache and loses over a 4-bit V, where the verify step dequantizes every row and a narrow
+window no longer amortises the fixed cost. **Off by default**; enable it only with an F16 or q8_0 V cache. On prose the
+controller settles at a width of 2 to 3, well below the 5 that was assumed best.
+
 ### Not re-measured here
 
 Perplexity and KL divergence of the quantized KV caches. Upstream reports, for the q8_0 cache against F16, perplexity
