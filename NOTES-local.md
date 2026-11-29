@@ -431,7 +431,8 @@ pp 2048 → 12.52 TFLOP，专家权重只需读 13.7 GB（一次遍历）。
 
 ### B0b. 「Vulkan 后端拖累」的假设已被证伪（2026-11-26 实测）
 
-给 Makdok 分支另编了 Vulkan 版（`D:\software\makdok-llama\build-vk`），同卡同权重：
+给 Makdok 分支另编了 Vulkan 版（构建目录 `build-vk`，2026-11-29 删除，重编要走 CMake 的 `-DGGML_VULKAN=ON`），
+同卡同权重：
 
 | 引擎 / 后端 | prefill pp512 | prefill pp2048 | decode |
 |---|---|---|---|
