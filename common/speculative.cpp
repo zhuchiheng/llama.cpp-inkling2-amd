@@ -1800,27 +1800,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
-    // local: adaptive draft width. A fixed width spends a full verify window on every token even when the
-    // acceptance cannot pay for it -- measured on this box, width 7 against 5 cost 3.5 % of decode on prose at
-    // 2k depth and 8.2 % at 30k. Keep one width per sequence and let the measured accept length decide.
-    // INKLING2_ADAPT_WIDTH=1 turns it on (opt-in: it wins with an F16 KV cache, loses with a q4_0 V).
-    static bool adapt_enabled() {
-        static const bool on = []() { const char * e = getenv("INKLING2_ADAPT_WIDTH"); return e && e[0] != '0'; }();
-        return on;
-    }
-    std::vector<int32_t> adapt_width;   // current width per sequence
-    std::vector<float>   adapt_len;     // EMA of accepted drafts per window
-    std::vector<int32_t> adapt_rounds;  // windows seen at the current width
-
-    void adapt_reset(llama_seq_id seq_id) {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) adapt_width.size()) {
-            return;
-        }
-        adapt_width [seq_id] = params.n_max;
-        adapt_len   [seq_id] = (float) params.n_max * 0.5f; // unknown: start neutral
-        adapt_rounds[seq_id] = 0;
-    }
-
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -1835,17 +1814,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
-
-        adapt_width.assign(n_seq, this->params.n_max);
-        adapt_len  .assign(n_seq, (float) this->params.n_max * 0.5f);
-        adapt_rounds.assign(n_seq, 0);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
-            adapt_reset(seq_id);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1871,10 +1845,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            // local: adaptive width when INKLING2_ADAPT_WIDTH is on (see adapt_reset)
-            const int32_t n_draft = adapt_enabled() && seq_id < (llama_seq_id) adapt_width.size()
-                ? std::max(2, adapt_width[seq_id])
-                : params.n_max;
+            const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1981,44 +1952,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
         }
     }
-
-    // local: track the accept length per sequence and move the width toward the one that pays.
-    // A width of w costs a verify window of w+1 rows; the drafts it returns are worth it only while the
-    // accept length stays close to w. Rules, measured against a fixed width on this box:
-    //   - drop one when the smoothed accept length falls below 0.6 * w
-    //   - rise one when it stays above 0.85 * w
-    //   - never below 2 (a width of 1 is plain decoding with a wasted window)
-    // Rounds are counted at the current width so one lucky or unlucky window cannot move it.
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-        if (!adapt_enabled() || seq_id < 0 || seq_id >= (llama_seq_id) adapt_width.size()) {
-            return;
-        }
-        const int32_t w = adapt_width[seq_id];
-        // n_accepted counts the drafts the target kept, the anchor is separate
-        const float len = (float) n_accepted;
-        adapt_len[seq_id] = 0.7f * adapt_len[seq_id] + 0.3f * len;
-        adapt_rounds[seq_id]++;
-
-        const int32_t min_rounds = 8;
-        if (adapt_rounds[seq_id] < min_rounds) {
-            return;
-        }
-
-        const float ema = adapt_len[seq_id];
-        int32_t next = w;
-        if (ema < 0.60f * (float) w && w > 2) {
-            next = w - 1;
-        } else if (ema > 0.85f * (float) w && w < params.n_max) {
-            next = w + 1;
-        }
-        if (next != w) {
-            LOG_INF("%s: seq %d width %d -> %d (mean accept length %.2f over %d windows)\n",
-                    __func__, (int) seq_id, w, next, (double) ema, adapt_rounds[seq_id]);
-            adapt_width [seq_id] = next;
-            adapt_rounds[seq_id] = 0;
-        }
-    }
-
 };
 
 // LiliCorr: walks the lattice of the scorer over the top-k candidates of the block, which reads the

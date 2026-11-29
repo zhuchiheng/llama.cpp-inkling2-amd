@@ -183,52 +183,6 @@ Files it expects:
 The `-old` suffix matters: this branch reads the `inkling2` layout, not the newer `inkling2_loop` one that upstream
 merged on 2026-11-21.
 
-## Adaptive draft width (opt-in, `INKLING2_ADAPT_WIDTH=1`)
-
-A fixed `--spec-draft-n-max` spends a full verify window on every token even when the acceptance cannot pay for it.
-Measured here on prose summaries, width 7 against width 5 cost 3.5 % of decode at 2k depth and 8.2 % at 30k. A
-per-sequence controller was added to `common/speculative.cpp` (`adapt_width`, `adapt_len`, `adapt_rounds`, the
-`accept()` override): it keeps an EMA of the accepted drafts, drops the width when the smoothed length falls below
-0.6 x width, raises it above 0.85 x width, and counts rounds at the current width so one window cannot move it.
-
-It wins with an F16 KV cache and loses with a 4-bit V:
-
-| setup | fixed n-max 5 | adaptive (cap 7) | delta |
-|---|---:|---:|---:|
-| context 65536, F16 KV, prose ~2k | 111.6 | **121.1** | **+8.5 %** |
-| context 65536, F16 KV, prose ~30k | 94.7 | **103.3** | **+9.1 %** |
-| context 262144, q8_0 K + q4_0 V, prose ~30k | **86.7** | 77.8 | **-10 %** |
-
-The trace shows why the F16 case wins and what the real optimum is:
-
-```
-width 7 -> 6 (mean accept length 3.13 over 8 windows)
-width 6 -> 5 (mean accept length 1.25 over 8 windows)
-width 5 -> 4 (mean accept length 1.23 over 8 windows)
-width 4 -> 3 (mean accept length 1.01 over 8 windows)
-width 3 -> 2 (mean accept length 0.79 over 8 windows)
-width 2 -> 3 (mean accept length 1.75 over 104 windows)
-```
-
-On prose the optimum is **2 to 3**, not 5. A fixed 3 also loses at depth (78.9 at 30k against 94.7 for 5), so the
-optimum moves with depth and content -- which is exactly what a fixed value cannot do.
-
-Why it loses with a q4_0 V: the verify step dequantizes each row, so a window costs more than it does over F16, and
-at width 2 the fixed per-window cost dominates. **Default is off**; turn it on only with an F16 or q8_0 V cache.
-
-## fp4-global KV: already what we run
-
-Tintero's `IK2_KV=fp4-global` stores global keys and values in E2M1 blocks, "72 bytes for K and 72 for V" per
-128-channel head, sliding layers kept in E4M3. A 128-value row at 4.5 bits is 72 bytes, so `-ctk q8_0 -ctv q4_0`
-is the same footprint for the V side.
-
-Measured here at context 131072: `-ctk q8_0 -ctv q4_0` **starts but never answers** (health 503, 14.49 GB resident,
-no HTTP response). The README ties the q4_0 V to contexts 196608 and 262144; below that it is not a supported
-combination. A more aggressive `q4_0 + q4_0` was therefore not attempted.
-
-**Conclusion: no headroom here.** The asymmetric pair is already in use at 262144, and it cannot be pushed further
-without an unsupported configuration.
-
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
