@@ -551,6 +551,49 @@ fused group. The patterns that exist are the authority on what is fused: `match_
 
 What is left of decode after all of this is compute, not glue: 24.5 % expert matmuls and 23.5 % q8_0 products.
 
+## Deep context: attention owns prefill, and the decode surprise is unaccounted for (2026-11-29)
+
+Profile of a 145,000-token prompt, `-ub 1536`, q8_0 K with q4_0 V, one graph of 12,546 nodes (532.6 ms), graphs on:
+
+| op | per graph | each | share | at 64 tokens of context |
+|---|---:|---:|---:|---:|
+| FLASH_ATTN_EXT_BANDED | 305.8 ms | **5,461 us** | **57.4 %** | 15.6 % (942 us) |
+| MoE experts (x17 nvfp4) | 80.2 ms | 1,823 us | 15.1 % | 28.3 % |
+| MUL_MAT q8_0 | 42.7 ms | 148 us | 8.0 % | 15.5 % |
+| MUL_MAT f32 | 29.4 ms | 92 us | 5.5 % | 10.4 % |
+| FUSED RMS_NORM x2 | 9.6 ms | 62 us | 1.8 % | 3.0 % |
+
+Prefill reads 145,265 tokens at 1,632-1,815 tok/s. **At depth the banded attention, not the experts, is what a long
+prompt spends its time on**: one call goes from 942 us at 64 tokens of context to 5,461 us here. Reference point: nib
+reads a 261,526-token prompt at 3,389 tok/s on this card, so this branch is about 2x behind exactly where the profile
+says the time is.
+
+**Deep decode was not profiled.** Three attempts failed: `llama-bench -p 145000 -n 32` merges the prefill and the
+decode graphs (both ~12,546 nodes, and the tracer groups by node count), `GGML_CUDA_INK2_TRACE_AT` never fires
+because `resolved` stays below the print point, and narrowing `GGML_CUDA_INK2_TRACE_NODES` to the decode range misses
+it at this depth. The server's decode at depth still does not reach `evt_close`, so one more hook is needed before
+this question can be answered. What is measured: decode at 145k reads **57.6 tok/s** without a drafter (17.4 ms a
+token) against ~88 tok/s (11.4 ms) at 64 tokens of context, i.e. **6 ms a token unaccounted for** - the KV read at
+this depth is about 2.3 GiB a token, which is 2.9 ms at the card's 800 GB/s, so neither bandwidth nor (see below)
+attention explains it on its own.
+
+**The split-K hypothesis was tested and does not hold.** `fattn-banded.cu:1079` splits over K only on the f32 path;
+the far mode hands the op to the generic flash attention instead, so a single-row decode might run on ~24 CTAs. With
+`GGML_CUDA_DISABLE_BANDED_MMA=1` (split path) against the default: decode at 145k **58.9** against **57.6** tok/s
+(+2.3 %, inside the run-to-run spread) and prefill 1,813 against 1,814. So the depth cost is not the missing split.
+
+### Where the next round should start
+
+1. **The deep-context attention kernel**, for prefill: 57.4 % of a long prompt and about 2x behind nib, which the
+   profile localises to one op. This is the largest confirmed gap left in the branch.
+2. **One more tracer hook** for the server decode at depth, so the unexplained 6 ms a token can be attributed instead
+   of guessed. Nothing else about deep decode should be attempted before that.
+3. Then, unchanged from before: the MoE expert kernel (24.5 % of a short-context token) and the q8_0 products
+   (23.5 %).
+4. Closed for good, do not reopen: sparse page attention (no free recall range), `GGML_CUDA_INK2_FA_Q8GQA_V4=0`
+   (throws), the CONCAT copies and larger-granularity fusion (already fused at 12-33 nodes), the sink projection
+   (worth 0.03 %).
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
