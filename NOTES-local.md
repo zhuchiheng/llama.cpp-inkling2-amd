@@ -530,6 +530,27 @@ the expert matmuls and 23.5 % to the q8_0 products, both real kernels, not copie
 Three bits are inert in this configuration (256, 2048, 4096): harmless, and a reminder that the mask is not a list of
 work that pays.
 
+## Fusing the control chain: it was already fused (2026-11-29)
+
+The decode profile put ~300 CONCAT launches and ~19 % of a token in the layout group, so the `control()` chain looked
+like the next fusion: `CONCAT(cur, message, dim 1)` + `RMS_NORM` + `loop_down`, 4 modules per layer application, 288
+chains per token. A fused `concat+rms` kernel was written (`ink2_concat_rms_f32`, one warp per row and half, strided
+so every load is a coalesced warp transaction), matched behind bit 32768 of `GGML_CUDA_INK2_FUSE_MASK`.
+
+It made decode **25 % slower**: 90.31 to 68.68 tok/s at `-ub 512`, and the launch count of one decode graph went from
+1,213 to 2,125. The reason is that the chain is already fused, in `ggml_cuda_ink2_match_gate` (`ggml-cuda.cu:4909`,
+mask **bit 4**): CONCAT, RMS_NORM, RESHAPE, MUL_MAT, MUL_MAT, TANH, SCALE, MUL, MUL_MAT, TANH, MUL, ADD, twelve nodes
+in one launch. Taking the first two nodes out of it splinters a 12-node fusion into a 2-node one plus the rest, and
+the mask scan already priced that fusion at **-17 %** when it is disabled. The change was reverted; the graph is back
+to 1,213 launches and 88.2 +- 0.5 tok/s.
+
+**Lesson for the next attempt: read the matchers first, not the profile.** Both wrong premises of this session (the
+CONCAT "copies" and this one) came from the op histogram, which shows *launches*, and every launch already covers a
+fused group. The patterns that exist are the authority on what is fused: `match_gate` (12 nodes, bit 4), `match_mix`
+(bit 2, the depth attention), the four sconv matchers (bits 8/64/128/1024), `match_post` (bit 1) and the rest.
+
+What is left of decode after all of this is compute, not glue: 24.5 % expert matmuls and 23.5 % q8_0 products.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
