@@ -5,9 +5,12 @@
 >
 > | 项 | 值 |
 > |---|---|
+> | 机型 | Lenovo 21LF |
+> | CPU | AMD Ryzen 7 8845H（8 核 16 线程，带 Radeon 780M 核显） |
+> | 内存 | 32 GB DDR5-7500（4 × 8 GB Hynix；系统可见 28 GB，余下被 780M 核显占用） |
 > | GPU | AMD Radeon RX 7900 XTX 24 GB（gfx1100，RDNA3），eGPU 走 OCuLink |
-> | CPU / RAM | Ryzen 7 5800X3D / 96 GB |
-> | 系统 | Windows 11 Pro |
+> | 系统 | Windows 11 家庭中文版（Build 26200） |
+> | 驱动 | Adrenalin 32.0.23033.1002 |
 > | HIP SDK | 6.4（上游按 7.2 测的） |
 >
 > ```bat

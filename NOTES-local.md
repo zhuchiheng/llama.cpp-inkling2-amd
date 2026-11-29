@@ -3,7 +3,8 @@
 # Local notes: Inkling 2 Mini on an RX 7900 XTX
 
 Measurements and traps from running this branch on one Windows machine: RX 7900 XTX 24 GB (gfx1100, eGPU over
-OCuLink), Ryzen 7 5800X3D, 96 GB RAM, HIP SDK 6.4. Written 2026-11-29. Every number below is measured on this box
+OCuLink), Ryzen 7 8845H (8C/16T, Radeon 780M iGPU), 32 GB DDR5-7500 (28 GB visible to Windows), Windows 11 Home
+(Chinese, build 26200), HIP SDK 6.4. Written 2026-11-29. Every number below is measured on this box
 unless a line says otherwise.
 
 ## The headline
