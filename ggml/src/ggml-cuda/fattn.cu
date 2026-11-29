@@ -265,13 +265,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 #if defined(GGML_USE_HIP)
         // local (RDNA3): GQA ratio 3 as 3 heads per tile instead of 4 with a padding column (a quarter less work).
         // GGML_CUDA_INK2_FA_GQA3 = 0 off, 16 or 32 = queries per tile (wider tiles need batches of more than 32 tokens).
+        // A wide tile halves the K/V loads per query, which pays on the far op of a long prefix (8,178 against 9,762 us
+        // at 30,720 keys) and costs on the 2,560-cell sliding-window ring (1,393 against 1,202 us), hence by depth.
         if constexpr (DKQ == 128 && DV == 128) {
             static const int gqa3 = [] {
                 const char * e = getenv("GGML_CUDA_INK2_FA_GQA3");
-                return e ? atoi(e) : 16;
+                return e ? atoi(e) : 32;
             }();
+            const bool wide = gqa3 >= 32 && Q->ne[1] >= 1024 && n_kv >= 16384;
             if (use_gqa_opt && gqa_ratio == 3 && gqa3 > 0 && Q->ne[1] > 16 && ggml_cuda_ink2_arch_ok(ggml_cuda_get_device())) {
-                if (gqa3 >= 32 && Q->ne[1] > 32) {
+                if (wide) {
                     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32, 3>(ctx, dst);
                 } else {
                     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16, 3>(ctx, dst);

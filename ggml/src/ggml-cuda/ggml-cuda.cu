@@ -7050,9 +7050,14 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         key += std::string(" ") + ggml_type_name(node->src[0]->type);
     }
-    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]) {
+    if ((node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_FLASH_ATTN_EXT_BANDED) && node->src[1]) {
         // the key count of the call (the full-attention layers and the sliding-window ring apart)
         key += std::string(" ") + ggml_type_name(node->src[1]->type) + " kv " + std::to_string(node->src[1]->ne[1]);
+        if (node->op == GGML_OP_FLASH_ATTN_EXT_BANDED) {
+            // the far op of a full layer reads the whole cache, the local one only the window ring
+            key += std::string(ggml_flash_attn_ext_banded_get_far(node) ? " far" : " local") +
+                " q " + std::to_string(node->src[0]->ne[1]);
+        }
     }
     hist[key]++;
     ggml_cuda_ink2_trace_state().cur = key;

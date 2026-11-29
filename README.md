@@ -172,6 +172,9 @@
 >
 > 用新默认实测（262144 + 视觉 + DFlash2，25675 token）：**prefill 2614、写入 131.5 tok/s、接受率 57.5%**，
 > 旧的 2048 是同 prompt 2350 / 111.5。
+> 深档（145,267 token，同为 `-ub 2048`）prefill **1704 → 1846**（+8.3%）：far 注意力的 tile 宽度改成按深度自适应
+> （`n_kv ≥ 16384` 且单批 ≥ 1024 token 时每个 tile 装 32 个 query，短环仍用 16）。decode 不受影响，该路径的 query 数
+> 远小于 1024，不会走宽 tile。做法与数据见 `NOTES-local.md`「The deep-context attention kernel is at the MMA roofline」。
 >
 > ## 视觉（可选，约 0.33 GB）
 >
@@ -492,8 +495,10 @@ llama-server -m "$MODEL" -ngl 99 -fa 1 -c 262144 -np 1 -b 8192 -ub 1536 --jinja 
 For 196608: `-c 196608` and only `INKLING2_DRAFT_KV_WINDOW=32768` (4 heads per group, the default). In the Windows command
 prompt set the two variables first (`set INKLING2_DRAFT_KV_WINDOW=32768`).
 
-- Measured on this machine, prose summary prompt, DFlash2: prefill 2388 tok/s at a 25675-token prompt, 1704 at 145267
-  (1234 at 1739 -- the first request of a fresh process warms the kernels); decode 106.8 / 112.2 / **81.2** tok/s at
+- Measured on this machine, prose summary prompt, DFlash2: prefill 2388 tok/s at a 25675-token prompt, 1846 at 145267
+  (that cell was re-measured on 2026-11-30 with the adaptive far-attention tile width and read 1704 before it, see
+  NOTES-local.md; the others predate both), 1234 at 1739 -- the first request of a fresh process warms the kernels;
+  decode 106.8 / 112.2 / **81.2** tok/s at
   those depths. Same prompt and depths with DSpark: 97.9 /
   103.0 / 67.3. DFlash2 wins all three here (+9 %, +9 %, **+21 %**). The 1739-token cell has a 22 % spread, so the +9 %
   there is weak; the deep cell is the solid one. Peak VRAM 22.3 GB dedicated with the vision encoder loaded, no spill. A

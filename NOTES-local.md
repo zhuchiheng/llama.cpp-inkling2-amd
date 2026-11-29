@@ -594,6 +594,64 @@ the far mode hands the op to the generic flash attention instead, so a single-ro
    (throws), the CONCAT copies and larger-granularity fusion (already fused at 12-33 nodes), the sink projection
    (worth 0.03 %).
 
+## The deep-context attention kernel is at the MMA roofline, and split-K has nothing to give (2026-11-30)
+
+The 5,461 us of the last round was an average over two different ops. `ggml-cuda.cu:7053` gave a shape key to
+`FLASH_ATTN_EXT` only, so every banded op fell into one bucket. With the key split by far/local and by KV extent a
+32,768-token prefill graph resolves into 48 layers: each of the 40 sliding-window layers runs one op on the ring
+(2,560 cells once the prompt passes it, 1,202 us a call) and the 8 full layers (`sliding_window_pattern`, every 6th of 48) run one far op over the whole
+prefix. The far op is linear in the KV extent, so at depth it is the whole story:
+
+| n_kv | far op, ncols1 = 16 | far op, ncols1 = 32 |
+|---:|---:|---:|
+| 19,456 | 6,077 us | 5,231 us |
+| 24,064 | 7,486 us | 6,403 us |
+| 30,720 | 9,762 us | 8,178 us |
+| 65,024 | - | 17,369 us |
+
+**The peak is not what AMD's 122.8 TFLOPS says.** A microbenchmark of back-to-back 16x16x16 f16 WMMA (the same
+`__builtin_amdgcn_wmma_*_w32` the kernel uses, `scripts/inkling2-amd/wmma_peak.cpp`) reads **143 TFLOPS with an f32 accumulator** and **144 TFLOPS with an f16
+one**: on gfx1100 an f32 accumulator costs nothing. Against that the far op runs at 59 TFLOPS as it was (41 %) and 71
+TFLOPS with the wide tile (49 %), so there is headroom, just not where the last round looked.
+
+**Split-K is not the answer.** `should_use_stream_k` (`fattn-common.cuh:1364`) already gets 768 output tiles against 96
+resident CTAs at 100 % tile efficiency, so stream-K stays off and no SM idles; the wide tile keeps the same 8 waves at
+384 tiles and 48 CTAs. The earlier `GGML_CUDA_DISABLE_BANDED_MMA=1` A/B agrees from the other side (deep decode 58.9
+against 57.6 tok/s, prefill 1,813 against 1,814).
+
+**What the two tile widths say about where the time goes.** Fitting t = a + b/ncols1 to the 30,720-key row gives
+a = 6.6 ms and b = 3.2 ms: two thirds of the op is a compute floor of 88 TFLOPS (61 % of peak) that the tile width
+cannot move, one third is the K/V load per query tile. That is why the wider tile wins 16 % and why going wider again
+would win only 6.5 % (ncols1 = 48, a new template instantiation plus an RDNA_144 config).
+
+**The one big lever left is pipelining, and RDNA has none.** `nstages` is `cp_async_available(cc) && ncols2 >= 2 ?
+target : 0` (`fattn-mma-f16.cuh:417`), and every RDNA target in the table is 1 (`:193-196`, and 1 for the two local GQA3
+configs at `:161-162`). With `nstages <= 1` there is no `async_kv_preload` (`:2469`) and no `rotate` (`:2250`), so a CTA
+waits on every K/V block before it computes it and concurrent CTAs do not rotate their start to share blocks in L2.
+gfx11 has no cp.async, so this needs a hand-written double buffer rather than a flag, and it targets the 6.6 ms compute
+floor rather than the loads.
+
+### Landed: adaptive tile width (`GGML_CUDA_INK2_FA_GQA3`, default on)
+
+The wide tile halves the K/V loads per query and pays on a long prefix, but costs on the 2,560-cell ring, so the dispatch
+(`fattn.cu:264-281`) takes 32 queries per tile only when `Q->ne[1] >= 1024 && n_kv >= 16384`. Interleaved repeats of
+`-p 65536` read **2,473 and 2,480 tok/s with 16 queries against 2,583 and 2,597 with 32: +4.6 %** (spread 0.6 %). At
+145,000 tokens it reads 1,863 and 1,857 against 1,887 / 2,007 / 2,008, i.e. **+7.7 %** once the first wide run
+after a model reload is dropped (two later runs agree to 0.04 %, so a run that follows a reload has to be thrown
+away). That is the +7.9 % the far op table predicts: the deep end gains more than the short one. Numerics: perplexity of a 16,384-token chunk reads **3.0069 +/- 0.06365 either way**; the tile width only decides
+which query rows share a CTA, not the accumulation order.
+
+**Decode is untouched, by construction and by measurement.** A single-token step and the 6-token verify batch of the
+drafter both fail `Q->ne[1] >= 1024`, so they take the same `case<128,128,16,3>` instantiation as before. Two
+interleaved repeats of `-n 64` read 85.24 and 85.85 against 84.72 and 84.45 tok/s: the second run of each pair is
+1 % lower, which is the order of the pair, not the tile. Decode also varies up to 5 % between processes (one sample
+here read 92.17), so do not read a decode difference from fewer than four interleaved runs.
+
+**Two measurement hazards found this round.** `GGML_CUDA_INK2_TRACE=3` at `-p 145000` produced a graph whose stamps all
+read 0 us next to a reported 24,750 tok/s, i.e. it measured nothing, so deep profiles still need another hook. And
+llama-bench repeats inside one process are stable to 0.6 %, while runs that reload the model differ by more than 10 %,
+so any A/B here has to be interleaved in one process.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
