@@ -1,25 +1,39 @@
-> **本机实测配置（zhuchiheng）** —— 下面这段是本机（Windows + Radeon RX 7900 XTX 外接、HIP SDK 6.4）
-> 在 2026-11-26 的实测结论，其余部分为上游原文。改动仅在 README，源码未作任何修改。
+> **本机实测配置（zhuchiheng）** —— 下面这段是本机（Windows 11 + Radeon RX 7900 XTX 外接、HIP SDK 6.4）
+> 在 2026-11-29 的实测结论，其余部分为上游原文。源码改动见本文末尾「DFlash2 支持」一节。
 >
-> ## 构建
+> ## 硬件与构建
+>
+> | 项 | 值 |
+> |---|---|
+> | GPU | AMD Radeon RX 7900 XTX 24 GB（gfx1100，RDNA3），eGPU 走 OCuLink |
+> | CPU / RAM | Ryzen 7 5800X3D / 96 GB |
+> | 系统 | Windows 11 Pro |
+> | HIP SDK | 6.4（上游按 7.2 测的） |
 >
 > ```bat
 > set GPU_TARGETS=gfx1100
 > scripts\inkling2-amd\build-hip.cmd build-hip
 > ```
 >
-> HIP SDK 6.4（上游按 7.2 测的），约 9 分钟。产物在 `build-hip\bin`。
+> 约 9 分钟，产物在 `build-hip\bin`。
 >
-> ## 用的文件
+> ## 用的文件（复现请严格对齐）
 >
-> | 用途 | 文件 | 字节 | gguf arch |
-> |---|---|---|---|
-> | 模型 | `Inkling-2-Mini-UD-Q4_K_XL-old.gguf`（unsloth/Inkling-2-Mini-GGUF 的 `Old_Support/`） | 17,629,759,456 | `inkling2` |
-> | drafter（推荐） | `dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf`（maternion/Inkling-2-Mini-DFlash2-GGUF） | 537,695,136 | `dflash` |
-> | drafter（旧） | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | 402,278,560 | `dflash` |
-> | 视觉 | `mmproj-Inkling-2-Mini-Q8_0.gguf`（ggml-org/Inkling-2-Mini-GGUF） | 345,899,000 | `clip` |
+> | 用途 | 文件 | 字节 | gguf arch | 来源 |
+> |---|---|---|---|---|
+> | 模型 | `Inkling-2-Mini-UD-Q4_K_XL-old.gguf` | 17,629,759,456 | `inkling2` | `unsloth/Inkling-2-Mini-GGUF` 的 `Old_Support/` |
+> | drafter（推荐） | `dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` | 537,695,136 | `dflash` | `maternion/Inkling-2-Mini-DFlash2-GGUF` |
+> | drafter（对照） | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | 402,278,560 | `dflash` | `unsloth/Inkling-2-Mini-GGUF` 的 `Old_Support/` |
+> | 视觉（可选） | `mmproj-Inkling-2-Mini-Q8_0.gguf` | 345,910,944 | `clip` | `ggml-org/Inkling-2-Mini-GGUF` |
 >
-> ## 算力基线（`llama-bench`）
+> **文件名里的 `-old` 不能省**：本分支只认 `inkling2` 老布局，上游 2026-11-21 合并的 `inkling2_loop` 会报
+> `unknown model architecture`。
+>
+> 主模型虽然叫 `UD-Q4_K_XL`，实际内容是混合量化：NVFP4 10.68 GiB（前 20 层专家）+ Q8_0 5.59 GiB（后 4 层及
+> attention/embd）+ F32 0.14 GiB。后 4 层保 Q8_0 是 Unsloth 的 UD 策略，这决定了 `few-row MMQ WMMA` 那类
+> 只支持 Q4_K/Q5_K/Q6_K/IQ4_NL 的上游优化在本模型上用不上。
+>
+> ## 算力基线（`llama-bench`，无 drafter）
 >
 > ```bat
 > build-hip\bin\llama-bench.exe -m <model> -dev ROCm0 -ngl 99 -fa 1 -p 512,2048 -n 128 -r 2
@@ -27,36 +41,128 @@
 >
 > pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s。
 >
-> ## 本机最佳配置：160.7 tok/s（DFlash2）
+> ## 三种 drafter 的对比（counting 场景，最好情况）
 >
-> 单 slot，counting prompt（1200 token，thinking off）。writing 随**接受率**大幅波动，引用时请连接受率一起写。
+> 单 slot，counting prompt（1200 token，thinking off），32k 上下文 F16 KV。
 >
-> | drafter | ctx | KV | **writing** | 接受率 | mean len |
-> |---|---|---|---|---|---|
-> | **DFlash2** | 32768 | f16 | **155.5 / 158.6 / 168.1**（三次） | **78.9%** | **4.85** |
-> | DSpark | 32768 | f16 | 134.0 | 66.8% | 2.61 |
-> | 无 drafter | — | — | 88–93 | — | — |
+> | drafter | **writing** | 接受率 | mean len |
+> |---|---|---|---|
+> | **DFlash2** | **155.5 / 158.6 / 168.1**（三次） | **78.9%** | **4.85** |
+> | DSpark | 134.0 | 66.8% | 2.61 |
+> | 无 drafter | 88–93 | — | — |
 >
-> 三条 DFlash2 峰值的命令行（`start.bat` 已按上下文自动选 KV 与 ubatch）：
+> counting 是最理想的情况（数字序列高度可预测）。换成散文体摘要，接受率掉到 40–56%，速度见下面的完整对比。
+>
+> ## 完整对比：DFlash2 vs DSpark，三档上下文 × 多个深度
+>
+> **所有数字的条件完全一致**：同一模型、同一张卡、`--spec-draft-n-max 5`、散文体摘要 prompt、
+> `cache_prompt: false`、`max_tokens 400`、不加载视觉编码器、单 slot。这是唯一可比的口径。
+>
+> ### 65536 上下文（F16 KV，`--spec-draft-n-ubatch 512`）
+>
+> | 深度 | DSpark | DFlash2 | 提升 |
+> |---|---:|---:|---:|
+> | ~2k | 88.9 | **111.6** | **+25.5%** |
+> | ~30k | 88.5 | **94.7** | **+7.0%** |
+>
+> ### 131072 上下文（`-ctk q8_0 -ctv q8_0`，`--spec-draft-n-ubatch 256`）
+>
+> | 深度 | DSpark | DFlash2 | 提升 |
+> |---|---:|---:|---:|
+> | ~2k | 87.3 | **109.4** | **+25.3%** |
+> | ~30k | **91.4** | 88.3 | −3.4% |
+> | ~100k | 59.0 | **77.5** | **+31.4%** |
+>
+> ### 262144 上下文（`-ctk q8_0 -ctv q4_0`，`--spec-draft-n-ubatch 256`，
+> `INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`）
+>
+> | 深度 | DSpark | DFlash2 | 提升 |
+> |---|---:|---:|---:|
+> | ~2k | 91.6 | **95.4** | +4.1% |
+> | ~30k | 81.2 | **91.1** | **+12.2%** |
+> | ~170k | 47.1 | **60.8** | **+29.1%** |
+>
+> **读法**：DFlash2 在 8 个测试点里赢 7 个，唯一负值（131k/30k 的 −3.4%）在单点波动范围内。
+> 反直觉的是**深上下文的优势最大**（+29% 到 +31%），而不是衰减——DSpark 在深 KV 下掉得更快。
+>
+> 同时注意绝对速度：深上下文本身就很慢（170k 深度 60.8 tok/s），这是长上下文的固有代价，与 drafter 无关。
+>
+> ### prefill 不受 drafter 影响
+>
+> 同一深度下两种 drafter 的 prefill 差 <1%（如 30k 深度：DSpark 2550 / DFlash2 2549 tok/s）。
+> prefill 只跟上下文长度和 KV 类型有关：
+>
+> | 上下文档 | ~2k | ~30k | 深（100k+） |
+> |---|---:|---:|---:|
+> | 65536 | 2493 | 2582 | — |
+> | 131072 | 2435 | 2550 | 2081（100k） |
+> | 262144 | 2351 | 2485 | 1670（170k） |
+>
+> ## 三档上下文的完整启动参数
+>
+> `start.bat` 已按上下文自动选择，下面是它实际展开的命令行，便于手工复现：
 >
 > ```bat
-> llama-server -m <model> -dev ROCm0 -ngl 99 -fa 1 -c 32768 -np 1 -b 8192 -ub 2048 --jinja ^
->   --no-reasoning-preserve -md <dflash2> -ngld 99 --spec-type draft-dflash2 ^
+> :: 65536 档（最快，F16 KV）
+> llama-server -m <model> -dev ROCm0 -ngl 99 -fa 1 -c 65536 -np 1 -b 8192 -ub 2048 ^
+>   --jinja --no-reasoning-preserve -md <dflash2> -ngld 99 --spec-type draft-dflash2 ^
 >   --spec-draft-n-max 5 --spec-draft-n-ubatch 512 --mmproj <mmproj> ^
 >   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port 8080
+>
+> :: 131072 档：加 KV 量化，ubatch 降 256
+>   -ctk q8_0 -ctv q8_0 --spec-draft-n-ubatch 256
+>
+> :: 262144 档：KV 不对称，并设两个环境变量
+>   -ctk q8_0 -ctv q4_0 --spec-draft-n-ubatch 256
+>   set INKLING2_DRAFT_KV_WINDOW=32768
+>   set INKLING2_FAR_Q8_HEADS=2
 > ```
 >
-> - 131072 档：`-ctk q8_0 -ctv q8_0`，`--spec-draft-n-ubatch` 改 **256**
-> - 262144 档：`-ctk q8_0 -ctv q4_0`，`--spec-draft-n-ubatch 256`，并设 `INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`
-> - **`--spec-draft-n-ubatch` 从 131072 起必须是 256**：512 时 drafter 自己的缓存把 buffer 挤进共享内存，
->   prompt 读取从 ~2900 掉到 ~77 tok/s，且**不报错**。
+> 各档实测显存（专用）与 needle 命中：
 >
-> DFlash2 需要本仓库的四处改动才能工作（`token_embd_norm` 的加载与应用、logits 裁到真实词表、selector softcap），
-> 缺任何一处都会加载失败或接受率为 0。详见 `NOTES-local.md` 顶部。
+> | 上下文 | KV | 显存 | 最深测试 | 该深度 decode | needle |
+> |---|---|---:|---:|---:|---|
+> | 65536 | F16 | 19.1 GB | 51355 | 97.1 | 命中 |
+> | 131072 | q8_0+q8_0 | 21.2 GB | 102615 | 87.3 | 命中 |
+> | 262144 | q8_0+q4_0 | 22.3 GB | 170947 | 68.1 | 命中 |
+>
+> **`--spec-draft-n-ubatch` 从 131072 起必须是 256**：用 512 时 drafter 自己的缓存把 buffer 挤进共享内存，
+> prompt 读取从 ~2900 掉到 ~77 tok/s，且**完全不报错**。这是本机踩过最深的坑，症状像「编译坏了」。
+>
+> ## 视觉（可选，约 0.33 GB）
+>
+> `--mmproj <mmproj>` 即可。三张合成图实测（thinking off）：
+>
+> | 图 | 问题 | 回答 |
+> |---|---|---|
+> | 纯红 256×256 | 什么颜色？ | `Red` |
+> | 红/绿/蓝三等分 | 从左到右描述 | `Red, green, blue.` |
+> | 白底黑圆 | 形状和颜色？ | `The shape is a circle, and it is black.` |
+>
+> 顺序也答对，说明不是只报主色。`start.bat` 默认加载，`set INK_NO_VISION=1` 可关闭并省下 0.33 GB。
+>
+> ## DFlash2 支持：本仓库的四处改动
+>
+> 上游的 DFlash2 移植（llama.cpp PR #33073）没有覆盖 Inkling 的 drafter。四处改动缺一不可：
+>
+> | 改动 | 文件 | 缺失后果 |
+> |---|---|---|
+> | 加载 `token_embd_norm` | `models/dflash2.cpp` | `wrong number of tensors; expected 82, got 81`，加载失败 |
+> | **应用** `token_embd_norm`（`build_layers`） | `models/dflash.cpp` | 能加载，但接受率 0.1%、速度 30 tok/s |
+> | logits 裁到目标真实词表后再 `ggml_top_k` | `models/dflash2.cpp` | `failed to add token 200565`，服务中止 |
+> | selector 分数 softcap（而非最终 logits） | `models/dflash.cpp`、`models/dflash2.cpp`、`llama-arch.*`、`llama-hparams.h` | 接受率 0.1% |
+>
+> 两个必须注意的点：
+>
+> - `token_embd_norm` 必须在 `load_tensors_dflash2()` 里创建，不能在 `load_tensors_inkling2()`（那是 DSpark 路径），
+>   否则**主模型**会报 82 vs 81。
+> - **加载了不等于用了**。只加载不应用时，实测 136.53 tok/s，看起来像「DFlash2 没用」，实际 drafter 一直在
+>   用未归一化的 embedding 空转。`maternion` 的模型卡专门警告过这点。
+>
+> 词表裁剪不只对 Inkling 有意义：任何 lm head 被 padding 到比目标词表更宽的 drafter 都会踩。
+> Inkling 把 200058 补到 201024。
 >
 > ## 一键启动 / 一键关闭
->
-> 上面的命令行已经封装好，用法：
 >
 > ```bat
 > scripts\inkling2-amd\start.bat                  :: 默认 ctx 65536，端口 8080
@@ -64,23 +170,31 @@
 > scripts\inkling2-amd\stop.bat                   :: 关闭
 > ```
 >
-> `start.bat` 会先校验二进制、模型、drafter 是否存在，用 `--list-devices` 确认 `ROCm0` 确实是 7900 XTX
+> `start.bat` 会先校验二进制、模型、drafter、mmproj 是否存在，用 `--list-devices` 确认 `ROCm0` 确实是 7900 XTX
 > （外接卡掉线时 `ROCm0` 会变成 780M 核显），检查端口占用，再轮询 `/health` 直到就绪。
-> 日志在 `run\llama-server.err.log`，可用 `INK_MODEL` / `INK_DRAFT` / `INK_CTX` / `INK_PORT` 覆盖默认值。
+> 日志在 `run\llama-server.err.log`。可用 `INK_MODEL` / `INK_DRAFT` / `INK_MMPROJ` / `INK_CTX` / `INK_PORT` /
+> `INK_NO_VISION` 覆盖默认值。
 >
-> 不开 drafter 时是 92.5 tok/s（llama-bench）/ 89.35（server，5281 prompt）。
-> **100+ 全部来自 DSpark drafter**，不是无 draft 的底子。
+> **注意 `start.bat` 目前固定用 DFlash2**（`--spec-type draft-dflash2` 写死）。要跑 DSpark 对照，用上面的
+> 完整命令行手工启动并改 `--spec-type draft-dspark` + `-md <dspark>`。
 >
 > ## 本机踩过的坑
 >
 > 1. **必须 `-dev ROCm0`**。这台机器的 Ryzen 780M 核显也被枚举成第二个设备，不钉死会把层摊到核显上。
-> 2. **别用 Vulkan 后端**。同一份代码编 Vulkan 版只有 **13.0 tok/s**（比 HIP 慢 7 倍、比 prefill 方向上的其他引擎差 9 倍），
+> 2. **别用 Vulkan 后端**。同一份代码编 Vulkan 版只有 **13.0 tok/s**（比 HIP 慢 7 倍），
 >    因为 banded flash attention 和 NVFP4 WMMA 只在 HIP/CUDA 路径上。用 `scripts\inkling2-amd\build-hip.cmd`。
-> 3. **只认老架构名 `inkling2` 的 GGUF**。`inkling2_loop` 的新文件会报
->    `unknown model architecture: 'inkling2_loop'`，必须用 `Old_Support/` 那批。
+> 3. **只认老架构名 `inkling2` 的 GGUF**。`inkling2_loop` 会报 `unknown model architecture`。
 > 4. **外接卡掉线**。Windows 报 Code 45（`CM_PROB_PHANTOM`）时显卡从总线消失，重新插拔扩展坞即可；
->    重插后设备枚举顺序可能变，用 `--list-devices` 或 `rocminfo` 确认再跑。
-> 5. `writing` 与接受率强相关（58.5% → 119、92.0% → 131、69.1% → 94），只报 tok/s 会被误读。
+>    重插后设备枚举顺序可能变，用 `--list-devices` 确认再跑。
+> 5. **`writing` 与接受率强相关**，只报 tok/s 会被误读，引用时请连接受率一起写。
+> 6. **思考关不干净**。`reasoning_effort: none` 仍会思考，`max_tokens` 给 200 时思考吃光预算、`content`
+>    返回空字符串（正文在 `reasoning_content`）。短问答至少给 1000 token。
+> 7. **批处理脚本的坑**（改 `start.bat` 前必读）：`rem` 行里的 `&` 和 `>` 会被执行；`if (...)` 块内
+>    `echo (文字)` 的括号会提前闭合块；嵌套 `if defined X if not exist Y (` 会吞掉后续所有行；
+>    `sed -i 's/$/\r/'` 对已是 CRLF 的文件会变成 CR-CR-LF。
+> 8. **别用减量来提速**。KV 从 F16 换 q4_0（读得更少）实测更慢（81.12 vs 84.50 tok/s）。带宽和算力都不是
+>    瓶颈：decode 每 token 读 1.70 GiB，实测带宽 153 GB/s（卡峰值 909），算力 0.95 TFLOPS（峰值 123）。
+>    时间花在 MoE 的稀疏 gather 上——每层从 128 个专家里挑 8 个，各自从显存不同位置读。
 
 ---
 

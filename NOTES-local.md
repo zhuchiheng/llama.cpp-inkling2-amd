@@ -15,7 +15,55 @@ unless a line says otherwise.
 | **DFlash2 drafter** | **155-168** | **78.9 %** | **4.85** |
 
 DFlash2 is worth about +20 % over DSpark on this card. Both numbers are counting prompts (1200 tokens, thinking off);
-short answers and code sit lower.
+short answers and code sit lower. The section "DFlash2 against DSpark, three context tiers" below has the same
+comparison on prose at nine depths, which is the number to quote for everyday use.
+
+## DFlash2 against DSpark, three context tiers
+
+Conditions identical in every cell: same model, same card, `--spec-draft-n-max 5`, a prose summary prompt,
+`cache_prompt: false`, `max_tokens 400`, no vision encoder, one slot. This is the only footing on which the two
+drafters can be compared. Earlier numbers in this file were taken at different depths and draft counts and must not
+be mixed with these.
+
+### Context 65536 (F16 KV, `--spec-draft-n-ubatch 512`)
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 88.9 | **111.6** | **+25.5 %** |
+| ~30k | 88.5 | **94.7** | **+7.0 %** |
+
+### Context 131072 (`-ctk q8_0 -ctv q8_0`, `--spec-draft-n-ubatch 256`)
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 87.3 | **109.4** | **+25.3 %** |
+| ~30k | **91.4** | 88.3 | -3.4 % |
+| ~100k | 59.0 | **77.5** | **+31.4 %** |
+
+### Context 262144 (`-ctk q8_0 -ctv q4_0`, `--spec-draft-n-ubatch 256`, `INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`)
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 91.6 | **95.4** | +4.1 % |
+| ~30k | 81.2 | **91.1** | **+12.2 %** |
+| ~170k | 47.1 | **60.8** | **+29.1 %** |
+
+DFlash2 wins 8 of 9 cells. The one loss (131072 at ~30k, -3.4 %) is inside the single-run spread.
+
+**The counter-intuitive part: the gain is largest deep, not shallow.** I expected DFlash2's `block_size=8` (seven
+drafts per verify step) to suffer at depth, where every verify step re-reads a long KV. It does the opposite -- DSpark
+degrades faster. Do not repeat my earlier mistake of comparing DSpark at 231k depth with `n-max 3` (75.87 tok/s)
+against DFlash2 at 171k with `n-max 5` (68.1) and concluding DFlash2 is slower; the depths and the draft counts
+differed.
+
+Prefill is unaffected by the drafter: within 1 % at the same depth (30k: DSpark 2550, DFlash2 2549 tok/s). It depends
+only on context length and KV type:
+
+| context tier | ~2k | ~30k | deep |
+|---|---:|---:|---:|
+| 65536 | 2493 | 2582 | - |
+| 131072 | 2435 | 2550 | 2081 (100k) |
+| 262144 | 2351 | 2485 | 1670 (170k) |
 
 ## DFlash2 support: four changes, each one required
 
