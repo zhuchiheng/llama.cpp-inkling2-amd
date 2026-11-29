@@ -465,6 +465,37 @@ The conclusion on sparse attention itself does not change: the reach measurement
 150k prompt is still answered) shows there is no range where the model cannot see, so every page budget trades recall
 for speed.
 
+## The decode profile: where the 11 ms of a token go (2026-11-29)
+
+The same tracer, on a pure decode run (`-p 0 -n 64`, so no prefill graph mixes in): one graph of 12,464 nodes is one
+token, **10,589 us**, and it splits as follows. The decode path needed one more fix first: with graphs on it re-captures
+every token (the positions change), so the flush also had to be added to the update branch, not only to the replay one.
+
+| op | per token | each | share |
+|---|---:|---:|---:|
+| FUSED MUL_MAT_ID x4 nvfp4 (MoE experts) | 2,596 us | 29.5 us | **24.5 %** |
+| FUSED MUL_MAT x5 q8_0 | 1,336 | 27.8 | **12.6 %** |
+| MUL_MAT q8_0 | 1,154 | 23.5 | **10.9 %** |
+| FUSED CONCAT x33 / x11 / x8 / x6 / x7 ... | ~2,100 | 8-27 | **~19 %** |
+| FLASH_ATTN_EXT f16 kv 256 (sliding window) | 478 | 10.0 | 4.5 % |
+| FUSED RMS_NORM x2 | 463 | 3.0 | 4.4 % |
+| MUL_MAT_ID q8_0 | 354 | 44.3 | 3.3 % |
+| FUSED PAD x9 | 283 | 5.9 | 2.7 % |
+| MUL_MAT bf16 | 238 | 3.7 | 2.2 % |
+
+Two things stand out that prefill did not show:
+
+- **The layout copies are a sixth of a token.** About 300 CONCAT launches (fused into groups of 5 to 33) copy the hidden
+  state around for the loop messages; at decode they do not shrink with the batch, so they go from ~6.5 % of prefill to
+  ~19 % of decode. That is the cheapest large item to attack: the inputs are views of one tensor, so a kernel that reads
+  the four columns in place instead of concatenating them removes the copies.
+- **q8_0 products are 23.5 % together** (the 48 fused x5 groups and the 49 single ones), more than the experts. The
+  attention projections live there.
+
+MoE experts stay the single largest item at 24.5 %. Note also that a plain decode does not run the far banded
+attention in this measurement (the sliding-window calls at kv 256 dominate): at 64 tokens of context the global layers
+still take the dense path, so a deep-context decode profile is a separate run.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

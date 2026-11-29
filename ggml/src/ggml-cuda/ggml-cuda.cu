@@ -8452,6 +8452,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
+            // local: the decode path lands here on every token (the positions change, so the graph is re-captured); the
+            // stamps of that capture are on the device now, exactly as for a replayed graph
+            ggml_cuda_ink2_evt_flush(cuda_ctx->stream());
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
