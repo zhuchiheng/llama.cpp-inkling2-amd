@@ -496,6 +496,40 @@ MoE experts stay the single largest item at 24.5 %. Note also that a plain decod
 attention in this measurement (the sliding-window calls at kv 256 dominate): at 64 tokens of context the global layers
 still take the dense path, so a deep-context decode profile is a separate run.
 
+## Every fusion of this branch earns its 4-20 % at decode, and the CONCAT idea is dead (2026-11-29)
+
+`GGML_CUDA_INK2_FUSE_MASK` is a bitmask, one bit per fusion, parsed with `atoi`: a value like `0x7ffffffe` becomes 0
+and turns everything off (that first scan measured "no fusion at all" fifteen times, 85.75 to ~38 tok/s, and the
+generic path then spilled into shared GPU memory). Decimal only. With `-ub 512`, one process at a time and the free
+memory checked around every run, tg128 with all fusions on is 89.5-91.1 tok/s and one bit off costs:
+
+| bit | tg128 | delta | the pattern |
+|---|---:|---:|---|
+| 1 | 71.91 | **-20 %** | SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL: the normalize-and-clip chain |
+| 2 | 72.43 | **-20 %** | CONCAT x n, RMS_NORM, TRANSPOSE, CONT, REPEAT, MUL_MAT, SOFT_MAX, MUL_MAT: the depth mix |
+| 4 | 74.76 | -17 % | another mix/attention variant |
+| 8 | 79.74 | -12 % | SSM_CONV, RESHAPE, ADD, SCALE: the short-conv tail |
+| 64 | 82.76 | -8.4 % | sconv input: CONCAT(past, cur) plus the state copy |
+| 128 | 81.32 | -9.2 % | sconv with a SET_ROWS state write |
+| 16 | 84.37 | -6.6 % | the SITU/GLU chain |
+| 32 | 84.25 | -6.7 % | the router weight norm |
+| 512 | 86.05 | -4.7 % | (pattern with a range constraint) |
+| 1024 | 86.52 | -4.2 % | the whole short convolution |
+| 256 | 90.20 | 0 | the multi-window sconv SET_ROWS variant: never taken here |
+| 2048 | 90.12 | 0 | the G-product step: never taken here |
+| 4096 | 89.82 | 0 | never taken here |
+| 8192 | 90.14 | 0 | unused bit |
+
+**This kills the CONCAT plan.** The `mix()` concatenation that looked like a third of the decode layout copies is
+inside bit 2, which is the second most valuable fusion in the build: those copies are one launch with a depth
+attention, and removing the copy while keeping the attention would buy nothing. The same holds for the short-conv
+staging (bit 64) and its state write (bit 128). What is expensive at decode is the *number of launches*, and this
+branch already merges the chains it knows; the remaining lever is merging further (the 10.6 ms token leaves 24.5 % to
+the expert matmuls and 23.5 % to the q8_0 products, both real kernels, not copies).
+
+Three bits are inert in this configuration (256, 2048, 4096): harmless, and a reminder that the mask is not a list of
+work that pays.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
