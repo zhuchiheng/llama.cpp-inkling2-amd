@@ -236,7 +236,12 @@
 > 7. **批处理脚本的坑**（改 `start.bat` 前必读）：`rem` 行里的 `&` 和 `>` 会被执行；`if (...)` 块内
 >    `echo (文字)` 的括号会提前闭合块；嵌套 `if defined X if not exist Y (` 会吞掉后续所有行；
 >    `sed -i 's/$/\r/'` 对已是 CRLF 的文件会变成 CR-CR-LF。
-> 8. **别用减量来提速**。KV 从 F16 换 q4_0（读得更少）实测更慢（81.12 vs 84.50 tok/s）。带宽和算力都不是
+> 8. **`GGML_CUDA_INK2_FA_Q8GQA_V4=0` 会崩，别设它**。2026-11-29 在 262144 档 + DFlash2 上实测：prompt 读完（25,675
+>    token / 2,709 tok/s）后，第一个验证步抛出 `got exception: invalid vector subscript`（HTTP 500），每次请求都崩。
+>    **单行 decode 不会触发**，所以用 `llama-bench -n 128` 测这个开关会得到 90.00 对 86.84 的"更好"数字——
+>    llama-bench 不起 drafter，压根不构造验证批。而这个开关的文档定义恰恰就是"2 到 8 行的验证批走向量核"。
+>    默认值是 `1`（本页所有测量都用默认），在回退路径修好前别动。
+> 9. **别用减量来提速**。KV 从 F16 换 q4_0（读得更少）实测更慢（81.12 vs 84.50 tok/s）。带宽和算力都不是
 >    瓶颈：decode 每 token 读 1.70 GiB，实测带宽 153 GB/s（卡峰值 909），算力 0.95 TFLOPS（峰值 123）。
 >    时间花在 MoE 的稀疏 gather 上——每层从 128 个专家里挑 8 个，各自从显存不同位置读。
 
@@ -876,6 +881,13 @@ experts per layer, each read from a different place in VRAM. That is why reading
   so where it applies.
 - The diagnostics listed above are still in the code (off by default, read once at start-up); the switches that give
   wrong results are compiled out unless `GGML_CUDA_INK2_COST_TOOLS` is defined.
+- **`GGML_CUDA_INK2_FA_Q8GQA_V4=0` throws on the verify path; do not set it.** Measured 2026-11-29 on the 262144 tier
+  with the DFlash2 drafter: the prompt is read in full (25,675 tokens at 2,709 tok/s) and the first verify step then
+  fails with `got exception: invalid vector subscript` (HTTP 500) on every request. A single-row decode does not trip
+  it, which is why a `llama-bench -n 128` run of the same switch reports 90.00 against 86.84 tok/s and looks harmless:
+  `llama-bench` runs no drafter, so it never builds a verify batch. The switch is documented for exactly the path that
+  breaks (2 to 8 rows over a q8_0 K with a q4_0 V). Its default is `1`, which is what every measurement here used;
+  leave it alone until the fallback is fixed.
 
 ## Attribution and license
 

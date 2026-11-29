@@ -297,6 +297,126 @@ up (`src/llama-graph.cpp:2733`); the experts are indexed by ids rather than gath
 copy, and the top-k/sort runs on device. What is left of nib's advantage is tile shape, LDS swizzling and register
 discipline inside MMQ/MMID, which is a rewrite, not a patch.
 
+## q4_0 V at 131072: it works, it is just slower (2026-11-29)
+
+The adaptive-width notes (the reverted 01f72a8) recorded that `-ctk q8_0 -ctv q4_0` at context 131072 "starts but
+never answers (health 503, 14.49 GB resident)". That does not reproduce on the current tree: the server loads the
+131072 tier with q4_0 V in 27 s, reports health 200, and answers an 85,471-token prompt. Both docs are clean of the
+claim, so the stale line is gone; what is worth keeping is the measurement it hid.
+
+llama-bench, `-fa 1 -ub 1536`, no drafter, one binary, 32,768-token prompt:
+
+| KV | pp32768 | tg128 |
+|---|---:|---:|
+| q8_0 K + **q8_0 V** | 2,793 | **92.29** |
+| q8_0 K + q4_0 V | 2,758 | 86.84 |
+| q8_0 K + q4_0 V, `GGML_CUDA_INK2_FA_Q8GQA_V4=0` | 2,775 | 90.00 |
+
+So the halved V costs 5.9 % of writing, and the Q8-GQA V4 variant (`fattn.cu:1278`, `ggml_cuda_ink2_fattn_q8_gqa_v`)
+gives back 3.6 % of that when it is switched off and the vector kernel takes the q4_0 V instead. The 262144 tier is
+forced onto q4_0 V by VRAM, not by speed, so `GGML_CUDA_INK2_FA_Q8GQA_V4=0` is the one knob to try there.
+
+**`V4=0` is broken on the verify path: it throws, it does not just run slower.** Confirmed at the 262144 tier with
+DFlash2 on 2026-11-29, after the prompt has been read and the first verify step runs:
+
+```
+E slot iterate: id 0 | task 0 | got exception: invalid vector subscript
+{"error":{"code":500,"message":"got exception: invalid vector subscript"}}
+```
+
+That is why the 32,768-token llama-bench number above looked good: llama-bench runs no drafter, so it only exercises
+single-row decode. The switch is documented as "verify batches over a q8_0 K with a q4_0 V go to the vector kernel",
+and that is exactly the path that goes out of bounds. **Keep `V4` at its default.** The `=0` number is kept here only
+as a record of what the vector kernel would give on single rows, not as a configuration to run.
+
+The rest of the run is useful: with the default kernel, 262144 tier, `-ub 1536`, one 25,675-token prompt reads at
+2,507 tok/s and writes 119.0 tok/s (3 runs, range 11.4 %), and a 145,267-token prompt reads at 1,650 tok/s and
+writes 88.1 (range 6.2 %, accept 53.8-58.0 %). The 145k writing figure is 8.5 % above the 81.2 recorded at `-ub 2048`.
+
+That 3x spread on one configuration is worth remembering on its own: at the 262144 tier a few hundred MB held by the
+desktop moves writing between 63 and 134 tok/s.
+
+## How far back dense attention still reads, and what it means for sparsity (2026-11-29)
+
+The sparse-attention plan (read only 224 pages of 64 positions) needed one number first: does the model already lose
+information beyond some distance? If it did, sparsifying past that distance would be free. It does not.
+
+A single needle ("the maintenance vault code is 7412-QX") placed at several distances before the question, greedy,
+`reasoning_effort: none`, one prompt length per tier so only the needle moves:
+
+| tier | prompt_n | needle distance back | 2k | 34k | 81k | 141k |
+|---|---:|---|---|---|---|---|
+| 131072, q8_0 K/V | 68,385 | 2k / 14k / 34k / 64k | hit | hit | hit | hit |
+| 262144, q8_0 K + q4_0 V | 149,565 | 2k / 34k / 81k / 141k | hit | hit | hit | hit |
+
+**Dense retrieval covers the whole context at 150k, so there is no free sparsity regime.** Any page selection is a
+quality trade, which is what nib's own MRCR numbers show from the other direction (8 needles at 128K-256K: 37 %).
+The plan to sparsify "only beyond what the model can use anyway" has no interval to act on.
+
+Two side readings worth keeping: the 262144 tier answers a 141k-back needle with q4_0 V, so the halved V does not
+cost retrieval; and a 150k-token prompt reads at 2,185-3,042 tok/s through the server with `-ub 1536`, no spill
+(prefill does degrade with depth: 3,042 early in the prompt, 2,185 at 60 %).
+
+Probes: `D:\software\llama_cppench_reach.py` (131072 tier) and `bench_reach256.py` (262144 tier).
+
+## The fork's per-op tracer cannot attribute prefill; the sink GEMM proved it (2026-11-29)
+
+The branch ships a device-side per-op timer: `GGML_CUDA_INK2_TRACE=1` counts launches per graph, `=3` (with
+`GGML_CUDA_DISABLE_GRAPHS=1`) writes the GPU wall clock before every launch and prints microseconds per op. On one
+prefill graph (12,338 nodes, 405 ms) it reported 64 `MUL_MAT bf16` at 1,778 us each: **28 % of prefill** for the
+per-layer sink projection, a [2304, 24] GEMM that computes 170 MFLOP per call, i.e. 0.096 TFLOPS.
+
+It is an artifact of the tracing mode, not a cost. Priced end to end with graphs enabled, by replacing that
+projection with a zero fill behind `INKLING2_SINK_MEASURE` and reading pp8192 twice on the same binary:
+
+| | pp8192 |
+|---|---:|
+| as shipped | 3,858.41 +- 14.32 |
+| sink projection replaced by zeros | 3,857.06 +- 7.15 |
+
+**No measurable difference.** With graphs disabled every launch pays its own host cost (allocation, rocBLAS set-up,
+synchronization) and the tracer charges it to the op; with graphs enabled that cost is paid once per graph. Any
+graphs-off figure for a small op is therefore unusable, and this one was 28 % of a profile that does not exist in
+the path we run. The measurement switch was reverted; nothing else changed.
+
+What this means for kernel work: **there is no per-op attribution on the graph path**, so tile and LDS tuning would
+be blind. The way forward, if that work is wanted, is to make the tracer stamp inside HIP graphs (its stamps are
+stream-ordered kernels, so the machinery is close), or to price each change with a full pp/tg A/B and nothing else.
+The one graph-on ablation that is cheap stays useful: replace a host-built tensor with a constant and re-read pp.
+
+## The per-op tracer now works inside HIP graphs, and the real prefill profile (2026-11-29)
+
+`GGML_CUDA_INK2_TRACE=3` used to require `GGML_CUDA_DISABLE_GRAPHS=1`, which made every launch pay its own host cost
+and charged that cost to the op. The stamps are stream-ordered kernels, so a capture bakes them into the graph and
+each replay re-runs them; only the readback had to move. `ggml-cuda.cu` now splits the old per-graph close into
+`evt_ensure` (allocates before any capture, since a capture may not allocate), `evt_close` (readback and bookkeeping)
+and `evt_flush` (called after `cudaGraphLaunch`); inside a capture `evt_tick` skips the readback and the spin kernel,
+which would otherwise be captured and hold the GPU for 40 ms on every replay.
+
+Profile of one prefill graph with graphs on (pp8192, `-ub 1536`, 12,338 nodes, 289.2 ms per graph, 21 graphs traced):
+
+| op | per graph | us each | share | graphs-off figure |
+|---|---:|---:|---:|---:|
+| FUSED MUL_MAT_ID x17 nvfp4 (MoE) | 81,708 | 1,857 | **28.3 %** | 23.5 % |
+| FLASH_ATTN_EXT_BANDED | 45,239 | 942 | **15.6 %** | 9.4 % |
+| MUL_MAT q8_0 | 44,757 | 155 | 15.5 % | 12.2 % |
+| MUL_MAT f32 | 30,221 | 105 | 10.4 % | 7.6 % |
+| MUL_MAT bf16 | 15,931 | 249 | 5.5 % | 28.1 % (artifact) |
+| FUSED RMS_NORM x2 | 8,546 | 55 | 3.0 % | 1.8 % |
+| FUSED MUL_MAT_ID x11 q8_0 | 8,311 | 2,078 | 2.9 % | 2.4 % |
+| FUSED MUL x8 | 7,281 | 152 | 2.5 % | 2.1 % |
+| CONT | 5,775 | 12,127 | 2.0 % | 3.6 % |
+| CONCAT (all variants) | ~19,000 | - | ~6.5 % | ~5.5 % |
+
+Two corrections to the graphs-off profile: `MUL_MAT bf16` falls from 28.1 % to 5.5 % (1,778 to 249 us each), and the
+large ops gain share because the small ones are no longer inflated. The MoE expert matmul is the top item, the banded
+flash attention second, and the 288 small f32 matmuls a surprising third at 10.4 %.
+
+No regression from the change: with `GGML_CUDA_INK2_TRACE` unset, tg128 reads 87.87 +- 0.20 after the patch and
+87.15 +- 1.88 with the patch stashed (same binary, back to back); pp8192 3,828 against 3,858. Decode reads 87-88 now
+against 92 earlier in the day on the same binary, which is the machine (hours of heavy runs, desktop VRAM), not the
+line of code: a `GGML_CUDA_INK2_TRACE` read and an early return per graph launch at most.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

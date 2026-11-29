@@ -7154,59 +7154,123 @@ static void ggml_cuda_ink2_evt_print(const std::map<int, ggml_cuda_ink2_evt_grou
     fflush(stderr);
 }
 
-static void ggml_cuda_ink2_evt_tick(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+// GGML_CUDA_INK2_TRACE=3 with HIP graphs on: the stamps are stream-ordered kernels, so a capture bakes them into the
+// graph and every replay re-runs them; the readback then has to happen after the launch, not inside the capture.
+// The helpers below split the old per-graph close into "ensure the buffers before any capture", "close" and "flush".
+static int ggml_cuda_ink2_trace_level() {
+    static const int level = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE"); return e ? atoi(e) : 0; }();
+    return level;
+}
+
+static bool ggml_cuda_ink2_trace_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &status) != hipSuccess) {
+        return false;
+    }
+    return status != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) {
+        return false;
+    }
+    return status != cudaStreamCaptureStatusNone;
+#endif
+}
+
+static ggml_cuda_ink2_evt_data & ggml_cuda_ink2_evt_state() {
     static ggml_cuda_ink2_evt_data st;
+    return st;
+}
+
+// a capture may not allocate: this runs before the first capture of the process
+static void ggml_cuda_ink2_evt_ensure() {
+    auto & st = ggml_cuda_ink2_evt_state();
+    if (st.dbuf != nullptr) {
+        return;
+    }
+    CUDA_CHECK(cudaMalloc((void **) &st.dbuf, st.n_slots * sizeof(unsigned long long)));
+    st.hbuf.resize(st.n_slots);
+    st.keys.resize(st.n_slots);
+    int rate_khz = 100000;
+#if defined(GGML_USE_HIP)
+    if (cudaDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, ggml_cuda_get_device()) != cudaSuccess || rate_khz <= 0) {
+        rate_khz = 100000;
+    }
+#else
+    rate_khz = 2000000; // clock64 counts SM cycles, ~2 GHz
+#endif
+    st.us_per_tick = 1000.0 / rate_khz;
+    fprintf(stderr, "ink2 evt: device clock %d kHz\n", rate_khz);
+    atexit([]() { ggml_cuda_ink2_evt_print(ggml_cuda_ink2_evt_state().groups); });
+}
+
+// read the stamps of the graph that just ran back and fold them into the groups
+static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
+    auto & st = ggml_cuda_ink2_evt_state();
+    if (st.n_used <= 2 || st.n_used >= st.n_slots) {
+        return;
+    }
+    st.keys[st.n_used - 1] = ggml_cuda_ink2_trace_state().cur;
+    ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, st.n_used);
+    CUDA_CHECK(cudaMemcpyAsync(st.hbuf.data(), st.dbuf, (st.n_used + 1) * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto & g = st.groups[st.n_nodes];
+    // the cost of a stamp: the smaller of two stamps in a row and the shortest delta of the graph
+    double stamp = (double) (st.hbuf[1] - st.hbuf[0]) * st.us_per_tick;
+    for (int k = 2; k < st.n_used; ++k) {
+        stamp = std::min(stamp, (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
+    }
+    for (int k = 2; k < st.n_used; ++k) {
+        const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
+        g.sum_us[st.keys[k]] += us;
+        g.count[st.keys[k]]  += 1;
+        g.total_us           += us;
+    }
+    g.stamp_us += stamp;
+    g.graphs++;
+    if (++st.resolved == print_at && print_at > 0) {
+        ggml_cuda_ink2_evt_print(st.groups);
+    }
+    st.n_used = 0;
+}
+
+// after a captured graph was launched: its stamps are on the device now
+static void ggml_cuda_ink2_evt_flush(cudaStream_t stream) {
+    if (ggml_cuda_ink2_trace_level() < 3) {
+        return;
+    }
+    auto & st = ggml_cuda_ink2_evt_state();
+    if (st.dbuf == nullptr || st.n_used <= 2) {
+        return;
+    }
+    static const int print_at = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE_AT"); return e ? atoi(e) : 0; }();
+    ggml_cuda_ink2_evt_close(stream, print_at);
+}
+
+static void ggml_cuda_ink2_evt_tick(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
     static const int print_at = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE_AT"); return e ? atoi(e) : 0; }();
     cudaStream_t stream = cuda_ctx->stream();
-    if (st.dbuf == nullptr) {
-        CUDA_CHECK(cudaMalloc((void **) &st.dbuf, st.n_slots * sizeof(unsigned long long)));
-        st.hbuf.resize(st.n_slots);
-        st.keys.resize(st.n_slots);
-        int rate_khz = 100000;
-#if defined(GGML_USE_HIP)
-        if (cudaDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, ggml_cuda_get_device()) != cudaSuccess || rate_khz <= 0) {
-            rate_khz = 100000;
-        }
-#else
-        rate_khz = 2000000; // clock64 counts SM cycles, ~2 GHz
-#endif
-        st.us_per_tick = 1000.0 / rate_khz;
-        fprintf(stderr, "ink2 evt: device clock %d kHz\n", rate_khz);
-        atexit([]() { ggml_cuda_ink2_evt_print(st.groups); });
+    const bool capturing = ggml_cuda_ink2_trace_capturing(stream);
+    auto & st = ggml_cuda_ink2_evt_state();
+    if (!capturing) {
+        ggml_cuda_ink2_evt_ensure();
     }
     if (i < st.last_i) {
-        // a new graph: close and resolve the previous one, then hold the GPU while this one is queued
-        if (st.n_used > 2 && st.n_used < st.n_slots) {
-            st.keys[st.n_used - 1] = ggml_cuda_ink2_trace_state().cur;
-            ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, st.n_used);
-            CUDA_CHECK(cudaMemcpyAsync(st.hbuf.data(), st.dbuf, (st.n_used + 1) * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            auto & g = st.groups[st.n_nodes];
-            // the cost of a stamp: the smaller of two stamps in a row and the shortest delta of the graph
-            double stamp = (double) (st.hbuf[1] - st.hbuf[0]) * st.us_per_tick;
-            for (int k = 2; k < st.n_used; ++k) {
-                stamp = std::min(stamp, (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
-            }
-            for (int k = 2; k < st.n_used; ++k) {
-                const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
-                g.sum_us[st.keys[k]] += us;
-                g.count[st.keys[k]]  += 1;
-                g.total_us           += us;
-            }
-            g.stamp_us += stamp;
-            g.graphs++;
-            if (++st.resolved == print_at && print_at > 0) {
-                ggml_cuda_ink2_evt_print(st.groups);
-            }
+        // a new graph. Inside a capture the previous graph is closed after its launch (evt_flush), and the spin kernel
+        // would be captured and then hold the GPU on every replay.
+        if (!capturing) {
+            ggml_cuda_ink2_evt_close(stream, print_at);
         }
-        st.n_used  = 0;
         st.n_nodes = cgraph->n_nodes;
         static const long long spin_ticks = []() {
             const char * e = getenv("GGML_CUDA_INK2_TRACE_SPIN_US");
             const long long us = e ? atoll(e) : 40000;
-            return (long long) (us / st.us_per_tick);
+            return (long long) (us / ggml_cuda_ink2_evt_state().us_per_tick);
         }();
-        ggml_cuda_ink2_spin_kernel<<<1, 1, 0, stream>>>(spin_ticks);
+        if (!capturing) {
+            ggml_cuda_ink2_spin_kernel<<<1, 1, 0, stream>>>(spin_ticks);
+        }
         // two stamps in a row: the cost of one stamp, subtracted from every delta
         ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, 0);
         ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, 1);
@@ -7220,6 +7284,7 @@ static void ggml_cuda_ink2_evt_tick(ggml_backend_cuda_context * cuda_ctx, const 
         st.n_used++;
     }
 }
+
 // GGML_CUDA_INK2_TRACE=2: called before a node is dispatched; the time since the previous call belongs to the previous launch
 static void ggml_cuda_ink2_trace_tick(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
     static const int level = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE"); return e ? atoi(e) : 0; }();
@@ -8170,6 +8235,9 @@ static void ggml_cuda_mem_trace(ggml_backend_cuda_context * cuda_ctx, const ggml
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
+    if (ggml_cuda_ink2_trace_level() >= 3) {
+        ggml_cuda_ink2_evt_ensure(); // a capture may not allocate, see ggml_cuda_ink2_evt_tick
+    }
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -8399,6 +8467,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+        ggml_cuda_ink2_evt_flush(cuda_ctx->stream());
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
