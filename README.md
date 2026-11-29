@@ -56,44 +56,55 @@
 >
 > counting 是最理想的情况（数字序列高度可预测）。换成散文体摘要，接受率掉到 40–56%，速度见下面的完整对比。
 >
-> ## 完整对比：DFlash2 vs DSpark，三档上下文 × 多个深度
+> ## 完整对比：DFlash2 vs DSpark，三档上下文 × 多个深度（2026-11-29 重测）
 >
-> **所有数字的条件完全一致**：同一模型、同一张卡、`--spec-draft-n-max 5`、散文体摘要 prompt、
-> `cache_prompt: false`、`max_tokens 400`、不加载视觉编码器、单 slot。这是唯一可比的口径。
+> 这张表第一版每格只跑一次、采样用 `temperature 0.1`。后来实测发现那种口径的极差能到 20%（比要测的差异还大），
+> 所以整表重测：**greedy 采样**（`temperature 0`、`top_k 1`）、**逐字节相同的 prompt**、**每格 3 次**。
+>
+> 所有数字条件一致：同一模型、同一张卡、`--spec-draft-n-max 5`、散文体摘要 prompt、`max_tokens 400`、
+> 不加载视觉编码器、单 slot；第一次跑 `cache_prompt: false`，后两次用 prompt cache（只影响 prefill，不影响 decode）。
+> 「极差」列是 3 次的 (最大−最小)/均值。
 >
 > ### 65536 上下文（F16 KV，`--spec-draft-n-ubatch 512`）
 >
-> | 深度 | DSpark | DFlash2 | 提升 |
-> |---|---:|---:|---:|
-> | ~2k | 88.9 | **111.6** | **+25.5%** |
-> | ~30k | 88.5 | **94.7** | **+7.0%** |
+> | 深度（prompt token） | DSpark | DFlash2 | 提升 | 极差 D / F |
+> |---|---:|---:|---:|---:|
+> | 1739 | 109.8 | **150.1** | **+36.7%** | 4.9% / 5.9% |
+> | 25675 | 100.2 | **114.3** | **+14.1%** | 5.0% / 1.0% |
 >
 > ### 131072 上下文（`-ctk q8_0 -ctv q8_0`，`--spec-draft-n-ubatch 256`）
 >
-> | 深度 | DSpark | DFlash2 | 提升 |
-> |---|---:|---:|---:|
-> | ~2k | 87.3 | **109.4** | **+25.3%** |
-> | ~30k | **91.4** | 88.3 | −3.4% |
-> | ~100k | 59.0 | **77.5** | **+31.4%** |
+> | 深度（prompt token） | DSpark | DFlash2 | 提升 | 极差 D / F |
+> |---|---:|---:|---:|---:|
+> | 1739 | 105.0 | **128.3** | **+22.2%** | 7.4% / 15.3% |
+> | 25675 | 99.9 | **105.5** | +5.6% | 2.5% / 22.5% |
+> | 85471 | 99.3 | **105.8** | +6.5% | 16.1% / 16.3% |
 >
 > ### 262144 上下文（`-ctk q8_0 -ctv q4_0`，`--spec-draft-n-ubatch 256`，
 > `INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`）
 >
-> | 深度 | DSpark | DFlash2 | 提升 |
-> |---|---:|---:|---:|
-> | ~2k | 91.6 | **95.4** | +4.1% |
-> | ~30k | 81.2 | **91.1** | **+12.2%** |
-> | ~170k | 47.1 | **60.8** | **+29.1%** |
+> | 深度（prompt token） | DSpark | DFlash2 | 提升 | 极差 D / F |
+> |---|---:|---:|---:|---:|
+> | 1739 | 97.9 | **106.8** | +9.1% | 9.6% / 21.6% |
+> | 25675 | 103.0 | **112.2** | +8.9% | 22.0% / 7.2% |
+> | 145267 | 67.3 | **81.2** | **+20.7%** | 5.2% / 9.2% |
 >
-> **读法**：DFlash2 在 8 个测试点里赢 7 个，唯一负值（131k/30k 的 −3.4%）在单点波动范围内。
-> 反直觉的是**深上下文的优势最大**（+29% 到 +31%），而不是衰减——DSpark 在深 KV 下掉得更快。
+> **读法**（和第一版结论不同的地方要特别注意）：
 >
-> 同时注意绝对速度：深上下文本身就很慢（170k 深度 60.8 tok/s），这是长上下文的固有代价，与 drafter 无关。
+> 1. **DFlash2 赢下全部 8 格**，第一版里唯一反超的 131072/~30k（当时 −3.4%）没有复现，这次是 +5.6%。
+> 2. 优势**在浅上下文最大**（+36.7%），深上下文仍然可观（262144/145k 是 +20.7%），但 131072 的两个深点只有
+>    +5.6% 和 +6.5%——第一版"深上下文优势最大、DSpark 在深 KV 掉得更快"的说法只对 262144 那一档成立。
+> 3. 131072 那三格的极差到 15–22%，所以 +5.6% 和 +6.5% 这两个**处在噪声范围内**，只能说"没有证据表明 DSpark 更好"，
+>    不能说"DFlash2 明显更快"。所有 +14% 以上的格子都远超噪声。
+> 4. 绝对速度比第一版表高（greedy 下接受率更高、没有采样开销），所以**不要拿第一版的绝对值去和别的机器或别的
+>    采样参数比**；要比就比同一列。
+>
+> 深上下文本身很慢（145k 深度 81.2 tok/s），这是长上下文的固有代价，与 drafter 无关。
 >
 > ### prefill 不受 drafter 影响
 >
 > 同一深度下两种 drafter 的 prefill 差 <1%（如 30k 深度：DSpark 2550 / DFlash2 2549 tok/s）。
-> prefill 只跟上下文长度和 KV 类型有关：
+> prefill 只跟上下文长度和 KV 类型有关（~2k 那一列是全新进程的第一个请求，含 HIP 内核预热，热身后的重复请求会更高）：
 >
 > | 上下文档 | ~2k | ~30k | 深（100k+） |
 > |---|---:|---:|---:|
@@ -168,8 +179,8 @@
 > ## 一键启动 / 一键关闭
 >
 > ```bat
-> scripts\inkling2-amd\start.bat                  :: 默认 ctx 65536，端口 8080
-> scripts\inkling2-amd\start.bat 131072 8081      :: 换上下文和端口
+> scripts\inkling2-amd\start.bat                  :: 默认 ctx 262144，端口 8080
+> scripts\inkling2-amd\start.bat 65536 8081       :: 换上下文和端口
 > scripts\inkling2-amd\stop.bat                   :: 关闭
 > ```
 >
@@ -212,11 +223,14 @@ is the one that applies to the files above.
 
 Headline, this machine, context 65536, prose summary prompt:
 
-| setup | writing | acceptance | mean accept length |
-|---|---:|---:|---:|
-| DFlash2 drafter | **111.6** (~2k depth), 94.7 (~30k) | 56.1 % / 46.9 % | 3.81 / 3.35 |
-| DSpark drafter | 88.9 (~2k depth), 88.5 (~30k) | 40.0 % / 45.7 % | 3.00 / 3.29 |
-| no drafter | 88-93 | - | - |
+| setup | writing (1739 / 25675 prompt) | acceptance |
+|---|---:|---:|
+| DFlash2 drafter | **150.1 / 114.3** | 59.1 % / 44.8 % |
+| DSpark drafter | 109.8 / 100.2 | 41.0 % / 40.4 % |
+| no drafter | 88-93 | - |
+
+Taken greedily (`temperature 0`, `top_k 1`), three runs per cell; see "Writing by context and depth" below for the
+spread and for why the greedy figures sit above the earlier `temperature 0.1` ones.
 
 On a counting prompt (1200 tokens, highly predictable) DFlash2 reaches **155-168 tok/s** at 32k context with an F16 KV
 cache. That is the best case, not the everyday one; the three-tier table in the Chinese section has the full picture.
@@ -409,10 +423,12 @@ llama-server -m "$MODEL" -ngl 99 -fa 1 -c 131072 -np 1 -b 8192 -ub 2048 --jinja 
 - Memory: the global cache takes 2.1 GiB at 131072 instead of 4 GiB in F16; the sliding-window cache and the drafter's
   cache stay F16. The far kernel reads the q8_0 cache through an F16 copy of 4 of the 8 K/V heads at a time (256 MiB at
   131072, `INKLING2_FAR_Q8_HEADS`). A drafter ubatch of 256 halves the drafter's compute buffer (about 0.15 GB less).
-- Measured on this machine, prose summary prompt, DFlash2: prefill 2435 tok/s at ~2k depth, 2550 at ~30k, 2081 at
-  ~100k; decode 109.4 / 88.3 / 77.5 tok/s at those depths. Same prompt and depths with DSpark: 87.3 / **91.4** / 59.0.
-  DFlash2 wins at ~2k (+25 %) and ~100k (+31 %), loses once at ~30k (-3.4 %, inside the single-run spread). Peak VRAM
-  21.2 GB dedicated with the vision encoder loaded, no spill.
+- Measured on this machine, prose summary prompt, DFlash2: prefill 2393 tok/s at a 25675-token prompt, 2075 at 85471
+  (a 1739-token prompt reads slower, 1252, because the first request of a fresh process also warms the kernels);
+  decode 128.3 / 105.5 / 105.8 tok/s at those depths. Same prompt and depths with DSpark: 105.0 / 99.9 /
+  99.3. DFlash2 wins all three (+22 %, +5.6 %, +6.5 %), but the last two sit inside the 15-22 % spread of those cells --
+  read them as "DSpark is not better", not as a measured gain. Peak VRAM 21.2 GB dedicated with the vision encoder
+  loaded, no spill.
 - Quality: not re-measured here. Upstream reports perplexity 6.2667 for the q8_0 cache against 6.2608 for F16
   (+0.09 %) and a KL divergence of 0.0022, below the 0.0029 the same F16 cache gives through the dense attention path.
 - Margin: measured with about 3 GB of the card held by other programs (display included). With more held elsewhere,
@@ -438,10 +454,12 @@ llama-server -m "$MODEL" -ngl 99 -fa 1 -c 262144 -np 1 -b 8192 -ub 2048 --jinja 
 For 196608: `-c 196608` and only `INKLING2_DRAFT_KV_WINDOW=32768` (4 heads per group, the default). In the Windows command
 prompt set the two variables first (`set INKLING2_DRAFT_KV_WINDOW=32768`).
 
-- Measured on this machine, prose summary prompt, DFlash2: prefill 2351 tok/s at ~2k depth, 2485 at ~30k, 1670 at
-  ~170k; decode 95.4 / 91.1 / **60.8** tok/s at those depths. Same prompt and depths with DSpark: 91.6 / 81.2 / 47.1.
-  DFlash2 wins all three here (+4 %, +12 %, **+29 %**). Peak VRAM 22.3 GB dedicated with the vision encoder loaded, no
-  spill. A 170947-token prompt still answered a needle placed mid-text correctly.
+- Measured on this machine, prose summary prompt, DFlash2: prefill 2388 tok/s at a 25675-token prompt, 1704 at 145267
+  (1234 at 1739 -- the first request of a fresh process warms the kernels); decode 106.8 / 112.2 / **81.2** tok/s at
+  those depths. Same prompt and depths with DSpark: 97.9 /
+  103.0 / 67.3. DFlash2 wins all three here (+9 %, +9 %, **+21 %**). The 1739-token cell has a 22 % spread, so the +9 %
+  there is weak; the deep cell is the solid one. Peak VRAM 22.3 GB dedicated with the vision encoder loaded, no spill. A
+  170947-token prompt still answered a needle placed mid-text correctly.
 - Near the memory limit of the card: with 4 K/V heads per group, 262144 sits about 0.26 GB higher and every drafter step
   takes about 6 ms more, while the shared memory of the process does not move (no visible spill). 2 heads per group
   remove that for a slower reading (-7 % at 52.8k, -15 % at 125k, -22 % at 250k). With more of the card used by other
@@ -733,21 +751,31 @@ Prefill does not depend on the drafter: at the same depth the two drafters diffe
 
 ### Writing (decode) by context and depth, DFlash2 against DSpark
 
-Prose summary prompt, `max_tokens 400`, `--spec-draft-n-max 5` for both drafters.
+Re-measured on 2026-11-29. The first version of this table ran each cell once at `temperature 0.1`; that sampling puts
+the spread of three identical runs at up to 20 %, larger than the effect being measured. This pass uses greedy sampling
+(`temperature 0`, `top_k 1`), a byte-identical prompt, and three runs per cell. Prose summary prompt, `max_tokens 400`,
+`--spec-draft-n-max 5` for both drafters, no vision encoder, one slot; the first run with `cache_prompt: false`, the
+repeats off the prompt cache (prefill only, the decode is unaffected). "spread" is (max - min) / mean over the three runs.
 
-| context | depth | DSpark | DFlash2 | delta | acceptance (DFlash2) |
+| context | prompt tokens | DSpark | DFlash2 | delta | spread D / F |
 |---|---:|---:|---:|---:|---:|
-| 65536 | ~2k | 88.9 | **111.6** | +25.5 % | 56.1 % |
-| 65536 | ~30k | 88.5 | **94.7** | +7.0 % | 46.9 % |
-| 131072 | ~2k | 87.3 | **109.4** | +25.3 % | 52.8 % |
-| 131072 | ~30k | **91.4** | 88.3 | -3.4 % | 41.4 % |
-| 131072 | ~100k | 59.0 | **77.5** | +31.4 % | 41.7 % |
-| 262144 | ~2k | 91.6 | **95.4** | +4.1 % | 43.6 % |
-| 262144 | ~30k | 81.2 | **91.1** | +12.2 % | 47.2 % |
-| 262144 | ~170k | 47.1 | **60.8** | +29.1 % | 42.2 % |
+| 65536 | 1739 | 109.8 | **150.1** | +36.7 % | 4.9 / 5.9 % |
+| 65536 | 25675 | 100.2 | **114.3** | +14.1 % | 5.0 / 1.0 % |
+| 131072 | 1739 | 105.0 | **128.3** | +22.2 % | 7.4 / 15.3 % |
+| 131072 | 25675 | 99.9 | **105.5** | +5.6 % | 2.5 / 22.5 % |
+| 131072 | 85471 | 99.3 | **105.8** | +6.5 % | 16.1 / 16.3 % |
+| 262144 | 1739 | 97.9 | **106.8** | +9.1 % | 9.6 / 21.6 % |
+| 262144 | 25675 | 103.0 | **112.2** | +8.9 % | 22.0 / 7.2 % |
+| 262144 | 145267 | 67.3 | **81.2** | +20.7 % | 5.2 / 9.2 % |
 
-DFlash2 wins 8 of 9. The gain grows with depth rather than shrinking, which is the opposite of what its `block_size=8`
-(seven drafts per verify step) suggests: DSpark degrades faster in a deep KV.
+DFlash2 wins all eight cells. Two corrections to the first version: the one cell DSpark won (131072 at ~30k, then
+-3.4 %) does not reproduce, it is +5.6 % here; and the gain is largest at shallow depth (+36.7 %), not at depth. The deep
+column is still wide at 262144 (+20.7 %), but the two deep cells at 131072 are +5.6 % and +6.5 % while their spread is
+15-22 %: treat those two as "no evidence that DSpark is better", not as a measured gain. Everything above +14 % is well
+outside the spread.
+
+The absolute figures are higher than the first version because greedy sampling accepts more drafts and pays no sampling
+cost. Compare down a column, not across tables.
 
 ### The best case, and why it is not the everyday number
 

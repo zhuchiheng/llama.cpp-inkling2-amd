@@ -14,9 +14,9 @@ rem is what fits 262144 on a 24 GB card next to the vision encoder -- 22.3 GB de
 rem 256 (not 512) is required from 131072 up: at 512 the drafter's own cache pushes the buffers into shared memory and
 rem reading a prompt falls from ~2900 to ~77 tok/s with no error.
 rem
-rem Usage:  start.bat                  context 65536, port 8080
-rem         start.bat 131072           another context
-rem         start.bat 131072 8081      another context and port
+rem Usage:  start.bat                  context 262144, port 8080
+rem         start.bat 65536            another context
+rem         start.bat 65536 8081       another context and port
 rem         set INK_MODEL, INK_DRAFT, INK_MMPROJ before start.bat to use other files
 rem         set INK_NO_VISION=1        start without the vision encoder (frees about 0.33 GB)
 setlocal
@@ -24,7 +24,7 @@ setlocal
 set "CTX=%~1"
 set "PORT=%~2"
 if "%CTX%"==""  set "CTX=%INK_CTX%"
-if "%CTX%"==""  set "CTX=65536"
+if "%CTX%"==""  set "CTX=262144"
 if "%PORT%"=="" set "PORT=%INK_PORT%"
 if "%PORT%"=="" set "PORT=8080"
 

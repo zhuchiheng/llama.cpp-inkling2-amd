@@ -207,6 +207,57 @@ An earlier pair of single runs (121.1 adaptive against 111.6 fixed) suggested +8
 noise and are withdrawn.
 
 **Conclusion: keep the fixed `--spec-draft-n-max 5`.** For DFlash2 the block is the unit of work.
+
+### Does adaptive help DSpark? No (2026-11-29)
+
+The controller was moved into the dflash base class so both drafters could be asked, not argued about:
+`INKLING2_ADAPT_WIDTH=1`, widths 2..`--spec-draft-n-max`. DSpark's block is `block_size` rows whatever the width, so a
+narrower window only shrinks the target's verify step; the head still runs its full block.
+
+| 65536, F16 KV, greedy, one fixed prompt | fixed n-max 5 | adaptive | delta |
+|---|---:|---:|---:|
+| prompt 1739 | **109.8** | 97.2 | -11.5 % |
+| prompt 25675 | **100.2** | 99.6 | -0.6 % |
+
+The controller settles at the same widths as it did on DFlash2 (5 -> 4 -> 3 -> 2 -> 3, 33 moves over six runs) and the
+acceptance per window rises (41.0 -> 47.4 %), yet decoding is slower: fewer drafts is all that is left. DSpark over
+the 4-bit V cache was not measured -- that is the case where DFlash2 lost most (-10 %), and two losses of this shape do
+not need a third.
+
+Porting it also exposed a bug in the first version: with a narrowed width the DSpark block marked rows 1..n_draft as
+outputs while the draft loop still walked to `n_max`, so `llama_get_logits_ith` hit `batch.logits[5] != true` and the
+server died on `GGML_ASSERT(logits != nullptr)`. The block keeps its head at `n_max` rows now and only the returned
+draft count narrows.
+
+**Conclusion: adaptive is not a lever on either drafter. Reverted again, the code is not in the tree. The fixed
+`--spec-draft-n-max 5` stays.**
+
+### The DFlash2 against DSpark table, re-measured (2026-11-29)
+
+The README table was one run per cell at `temperature 0.1`. Re-measured with greedy sampling, a byte-identical prompt
+and three runs per cell, no vision encoder, one slot (`results.json` of the run: 16 cells):
+
+| context | prompt tokens | DSpark | DFlash2 | delta | spread D / F |
+|---|---:|---:|---:|---:|---:|
+| 65536 | 1739 | 109.8 | **150.1** | +36.7 % | 4.9 / 5.9 % |
+| 65536 | 25675 | 100.2 | **114.3** | +14.1 % | 5.0 / 1.0 % |
+| 131072 | 1739 | 105.0 | **128.3** | +22.2 % | 7.4 / 15.3 % |
+| 131072 | 25675 | 99.9 | **105.5** | +5.6 % | 2.5 / 22.5 % |
+| 131072 | 85471 | 99.3 | **105.8** | +6.5 % | 16.1 / 16.3 % |
+| 262144 | 1739 | 97.9 | **106.8** | +9.1 % | 9.6 / 21.6 % |
+| 262144 | 25675 | 103.0 | **112.2** | +8.9 % | 22.0 / 7.2 % |
+| 262144 | 145267 | 67.3 | **81.2** | +20.7 % | 5.2 / 9.2 % |
+
+What the re-measurement changed:
+
+- The single cell DSpark won (131072 at ~30k, then -3.4 %) does not reproduce; it is +5.6 % here.
+- The advantage is largest at shallow depth (+36.7 %), not at depth. The old reading ("deep context gains most because
+  DSpark degrades faster in a deep KV") holds only for 262144: the two deep cells at 131072 are +5.6 % and +6.5 %,
+  inside their own 15-22 % spread.
+- Absolute numbers are higher than the first table: greedy sampling accepts more drafts and pays no sampling cost. Read
+  down a column, never across tables.
+- The spread is not sampling noise alone: with greedy the generated length still differs between runs (EOS lands at a
+  different token), and the decode average covers the whole generation.
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
