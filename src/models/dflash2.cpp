@@ -17,6 +17,8 @@ void llama_model_dflash::load_tensors_dflash2() {
     dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
     dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
     dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+    // DFlash2 drafts carry the target's embed RMS norm; without it the draft reads unnormalized embeddings
+    tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
 
     load_tensors_dflash2_conv();
 
@@ -138,8 +140,19 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    // the lm head is padded (201024 rows for a 200058 vocabulary): top-k over the padded rows can pick ids the
+    // batch rejects, so cut the logits to the real vocabulary of the target model first
+    ggml_tensor * logits_real = res->t_logits;
+    int64_t n_vocab_real = 0;
+    if (g.cparams.ctx_other != nullptr) {
+        n_vocab_real = (int64_t) llama_get_model(g.cparams.ctx_other)->vocab.n_tokens();
+    }
+    if (n_vocab_real > 0 && n_vocab_real < res->t_logits->ne[0]) {
+        logits_real = ggml_cont(ctx0, ggml_view_2d(ctx0, res->t_logits, n_vocab_real, n_tokens, res->t_logits->nb[1], 0));
+    }
+
+    ggml_tensor * candidates  = ggml_top_k(ctx0, logits_real, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_real, 1, logits_real->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
@@ -177,6 +190,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
         score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        // DFlash2 softcaps the selector scores; without it the draft accepts nothing
+        if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
+            const float cap = hparams.f_final_logit_softcapping;
+            score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
+        }
 
         ggml_tensor * row = ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),

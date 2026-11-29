@@ -1499,6 +1499,34 @@ json oaicompat_chat_params_parse(
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
+    // LLAMA_SERVER_LOG_REQUEST=1: one line per chat request with what a client actually sent. A prompt that arrives
+    // thousands of tokens long is a client-side choice (history, tool schemas, workspace files), and the server log
+    // otherwise only shows the total after the fact.
+    static const bool log_request = []() { const char * e = std::getenv("LLAMA_SERVER_LOG_REQUEST"); return e && atoi(e) != 0; }();
+    if (log_request && body.contains("messages") && body.at("messages").is_array()) {
+        size_t chars = 0, tool_chars = 0, n_msg = 0;
+        for (const auto & msg : body.at("messages")) {
+            n_msg++;
+            if (!msg.contains("content") || msg.at("content").is_null()) { continue; }
+            const auto & content = msg.at("content");
+            if (content.is_string()) {
+                chars += content.get<std::string>().size();
+            } else if (content.is_array()) {
+                for (const auto & part : content) {
+                    if (part.contains("text") && part.at("text").is_string()) {
+                        chars += part.at("text").get<std::string>().size();
+                    }
+                }
+            }
+        }
+        if (has_tools) { tool_chars = tools.dump().size(); }
+        const auto max_tokens = json_value(body, "max_tokens", -1);
+        const auto n_predict  = json_value(body, "n_predict",  -1);
+        SRV_INF("chat request: messages=%zu content_chars=%zu tools=%zu tool_chars=%zu max_tokens=%d n_predict=%d stream=%d\n",
+                n_msg, chars, has_tools ? tools.size() : 0, tool_chars, max_tokens, n_predict, stream ? 1 : 0);
+    }
+
+
     if (!opt.use_jinja) {
         if (has_tools) {
             throw std::runtime_error("tools param requires --jinja flag");
@@ -1708,6 +1736,22 @@ json oaicompat_chat_params_parse(
     if (!out_session.grammar().empty()) {
         llama_params.erase("grammar");
         llama_params.erase("json_schema");
+    }
+
+
+    // LLAMA_SERVER_MIN_MAX_TOKENS=N: raise a client's max_tokens/n_predict to at least N. Some clients send
+    // max_tokens=1 as a liveness probe and then treat that as the reply, so the answer is cut after one token and
+    // reported as "reached the output token limit". A client that asks for more is left alone.
+    static const int min_max_tokens = []() { const char * e = std::getenv("LLAMA_SERVER_MIN_MAX_TOKENS"); return e ? atoi(e) : 0; }();
+    if (min_max_tokens > 0) {
+        for (const char * key : { "max_tokens", "n_predict" }) {
+            if (llama_params.contains(key) && llama_params[key].is_number()) {
+                const int v = llama_params[key].get<int>();
+                if (v > 0 && v < min_max_tokens) {
+                    llama_params[key] = min_max_tokens;
+                }
+            }
+        }
     }
 
     return llama_params;
