@@ -183,6 +183,30 @@ Files it expects:
 The `-old` suffix matters: this branch reads the `inkling2` layout, not the newer `inkling2_loop` one that upstream
 merged on 2026-11-21.
 
+## Adaptive draft width: tried, reverted
+
+A fixed `--spec-draft-n-max` looked wasteful: it spends a whole verify window even when the acceptance cannot pay
+for it. A per-sequence controller was written and merged (01f72a8), then measured properly and reverted (c746933).
+
+**The measurement lesson first, because it invalidated earlier conclusions.** The early numbers were single runs with
+`temperature 0.1` and a different prompt per repetition. Repeating them showed a spread of 19.8 % on one fixed
+configuration (79.3 / 93.6 / 97.2) -- far larger than any effect being chased. Controlling the content (greedy
+`temperature 0`, byte-identical prompt, three repetitions) brought the spread down to 3.8 %. Every number below uses
+that method; anything measured before it should be read as indicative only.
+
+| setup (65536, F16 KV, greedy, one fixed 30k prompt) | three runs | mean | spread |
+|---|---|---:|---:|
+| fixed n-max 5 | 107.0 / 110.2 / 111.2 | **109.5** | 3.8 % |
+| adaptive, cap 7 | 99.2 / 92.6 / 95.9 | **95.9** | 6.8 % |
+
+**Adaptive is 12.4 % slower**, not faster. The trace shows why: the width walks from 7 down to 2 in 28 steps because
+the accept length never reaches 0.85 x width. But DFlash2 drafts a whole block per pass, so a narrower window is not
+proportionally cheaper -- fewer accepted tokens is all that is left.
+
+An earlier pair of single runs (121.1 adaptive against 111.6 fixed) suggested +8.5 %; both sat inside the 19.8 %
+noise and are withdrawn.
+
+**Conclusion: keep the fixed `--spec-draft-n-max 5`.** For DFlash2 the block is the unit of work.
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

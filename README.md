@@ -759,6 +759,16 @@ and 88-112 tok/s. Quote the counting number only with that caveat.
 
 `llama-bench`, no drafter: pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s.
 
+### How these numbers were taken, and what it costs to trust them
+
+Decode speed varies with the text a model happens to write. Single runs at `temperature 0.1` with a slightly
+different prompt each time spread 19.8 % on one unchanged configuration (79.3 / 93.6 / 97.2), which is wider than
+most of the effects worth chasing. The numbers above that carry a delta were taken with greedy decoding
+(`temperature 0`, `top_k 1`), a byte-identical prompt and three repetitions, which brings the spread to 3.8 %.
+
+An adaptive draft width was built on that weaker method, appeared to give +8.5 %, and was withdrawn once measured
+properly: it is **12.4 % slower** (95.9 against 109.5 at 65536 with an F16 cache). DFlash2 drafts a whole block per
+pass, so narrowing the window does not make the pass proportionally cheaper. `--spec-draft-n-max 5` stays fixed.
 ### Not re-measured here
 
 Perplexity and KL divergence of the quantized KV caches. Upstream reports, for the q8_0 cache against F16, perplexity
