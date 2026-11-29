@@ -42,7 +42,8 @@
 > build-hip\bin\llama-bench.exe -m <model> -dev ROCm0 -ngl 99 -fa 1 -p 512,2048 -n 128 -r 2
 > ```
 >
-> pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s。
+> pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s（`llama-bench` 默认 ubatch）。
+> 加 `-ub 1536` 后同一命令读到 pp8192 **3802**、`-ub 1024` 读到 **3833**，见下面的 `-ub` 一节。
 >
 > ## 三种 drafter 的对比（counting 场景，最好情况）
 >
@@ -118,7 +119,7 @@
 >
 > ```bat
 > :: 65536 档（最快，F16 KV）
-> llama-server -m <model> -dev ROCm0 -ngl 99 -fa 1 -c 65536 -np 1 -b 8192 -ub 2048 ^
+> llama-server -m <model> -dev ROCm0 -ngl 99 -fa 1 -c 65536 -np 1 -b 8192 -ub 1536 ^
 >   --jinja --no-reasoning-preserve -md <dflash2> -ngld 99 --spec-type draft-dflash2 ^
 >   --spec-draft-n-max 5 --spec-draft-n-ubatch 512 --mmproj <mmproj> ^
 >   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port 8080
@@ -142,6 +143,35 @@
 >
 > **`--spec-draft-n-ubatch` 从 131072 起必须是 256**：用 512 时 drafter 自己的缓存把 buffer 挤进共享内存，
 > prompt 读取从 ~2900 掉到 ~77 tok/s，且**完全不报错**。这是本机踩过最深的坑，症状像「编译坏了」。
+>
+> ## `-ub` 是 prompt 读取的总开关（2026-11-29 实测）
+>
+> 本分支自 11-26 起用 `-b 8192 -ub 2048`，当初只比较过**写入**（136.39 对 134.87），prefill 从来不在那个比较里，
+> 而 ubatch 恰恰只影响 prefill。重测（`-b 8192`，llama-bench 无 drafter，RX 7900 XTX）：
+>
+> | `-ub` | pp8192 | pp65536 |
+> |---|---:|---:|
+> | 512 | 3252 | — |
+> | 1024 | **3833** | **3015** |
+> | 1536 | 3802 | 2599 |
+> | 2048（旧默认） | 2974 | 2378 |
+> | 4096 | 3005 | — |
+>
+> 走真实 server（262144 档 + DFlash2 + 视觉编码器，固定 25675 token 散文 prompt，每次 3 轮）：
+>
+> | 档 | `-ub` | prefill | 写入 |
+> |---|---|---:|---:|
+> | 65536 F16 | 2048 | 2423 | 108.4 |
+> | 65536 F16 | **1536** | **2711** | 105.0 |
+> | 262144 q8_0 K + q4_0 V | 2048 | 2350 | 111.5 |
+> | 262144 q8_0 K + q4_0 V | **1536** | **2525** | **122.2** |
+> | 262144 q8_0 K + q4_0 V | 1024 | 2710 | 96.0 |
+>
+> 写入那一列的两个值在独立的两轮里完全复现（同一个接受率、同一个生成长度），不是采样噪声。结论：**`-ub 1536` 两边都赢**，
+> 已是 `start.bat` 默认（`set INK_UB=1024` 走一次性长文档档，prefill 再快 7%、写入慢 14%）。2048 与 4096 两侧都更慢。
+>
+> 用新默认实测（262144 + 视觉 + DFlash2，25675 token）：**prefill 2614、写入 131.5 tok/s、接受率 57.5%**，
+> 旧的 2048 是同 prompt 2350 / 111.5。
 >
 > ## 视觉（可选，约 0.33 GB）
 >
@@ -349,7 +379,7 @@ cmake --build build-hip --target llama-server llama-bench llama-perplexity llama
 MODEL=<path to Inkling-2-Mini-UD-Q4_K_XL-old.gguf, see "Files" below>
 DRAFT=<path to dflash2/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf, see "Files" below>
 MMPROJ=<path to mmproj-Inkling-2-Mini-Q8_0.gguf, or drop --mmproj for text only>
-llama-server -m "$MODEL" -ngl 99 -fa 1 -c 65536 -np 1 -b 8192 -ub 2048 --jinja --no-reasoning-preserve \
+llama-server -m "$MODEL" -ngl 99 -fa 1 -c 65536 -np 1 -b 8192 -ub 1536 --jinja --no-reasoning-preserve \
   -md "$DRAFT" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch 512 \
   --mmproj "$MMPROJ" \
   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 \
@@ -365,8 +395,11 @@ JSON as `"{\"reasoning_effort\":\"none\"}"`.
   (17 629 759 456 bytes; rename it to `.gguf`). The DFlash2 drafter is `maternion/Inkling-2-Mini-DFlash2-GGUF`'s
   `Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` (537 695 136 bytes); the older DSpark drafter
   `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (402 278 560 bytes) still works with `--spec-type draft-dspark`.
-- `-ub 2048` is what this machine was measured with; it needs about 2 GB more than 1024. If the card is short of memory,
-  drop to `-ub 1024`. The drafter ubatch follows the context: 512 at 65536, **256 from 131072 up** (see "Context,
+- `-ub 1536` is what this machine was measured with. It is the one knob that moves prompt reading: a 25,675-token prompt
+  reads at 2,525 tok/s against 2,350 at `-ub 2048`, and llama-bench reads pp8192 3,802 against 2,974. Writing is the same
+  or better (122.6 against 112.0 tok/s at the 262144 tier, 105.0 against 108.4 at 65536). `-ub 1024` reads faster still
+  (pp8192 3,833, the 25k prompt at 2,710) and writes 14 % slower: use it for one-shot long documents. 2048 and 4096 are
+  slower on both sides. The drafter ubatch follows the context: 512 at 65536, **256 from 131072 up** (see "Context,
   ubatch and VRAM" for why).
 - `--backend-sampling` samples on the GPU: about 4 % faster writing with the drafter (four alternating A/B pairs on RX
   7900 XTX). The server turns it off by itself for requests with a grammar (tool calls), which then sample on the CPU.
@@ -413,7 +446,7 @@ card with the drafter and the vision encoder. The command line of "Run" with `-c
 `--spec-draft-n-ubatch 256`:
 
 ```sh
-llama-server -m "$MODEL" -ngl 99 -fa 1 -c 131072 -np 1 -b 8192 -ub 2048 --jinja --no-reasoning-preserve \
+llama-server -m "$MODEL" -ngl 99 -fa 1 -c 131072 -np 1 -b 8192 -ub 1536 --jinja --no-reasoning-preserve \
   -ctk q8_0 -ctv q8_0 -md "$DRAFT" -ngld 99 --spec-type draft-dflash2 \
   --spec-draft-n-max 5 --spec-draft-n-ubatch 256 --mmproj "$MMPROJ" \
   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 \
@@ -444,7 +477,7 @@ the drafts can change). At 262144 the far op also reads 2 K/V heads per group (`
 
 ```sh
 INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2 \
-llama-server -m "$MODEL" -ngl 99 -fa 1 -c 262144 -np 1 -b 8192 -ub 2048 --jinja --no-reasoning-preserve \
+llama-server -m "$MODEL" -ngl 99 -fa 1 -c 262144 -np 1 -b 8192 -ub 1536 --jinja --no-reasoning-preserve \
   -ctk q8_0 -ctv q4_0 -md "$DRAFT" -ngld 99 --spec-type draft-dflash2 \
   --spec-draft-n-max 5 --spec-draft-n-ubatch 256 --mmproj "$MMPROJ" \
   --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 \
@@ -785,7 +818,8 @@ and 88-112 tok/s. Quote the counting number only with that caveat.
 
 ### Baseline without a drafter
 
-`llama-bench`, no drafter: pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s.
+`llama-bench`, no drafter, default ubatch: pp512 **3308.55** / pp2048 **3289.28** / tg128 **92.53** tok/s.
+With `-ub 1536` the same binary reads pp8192 **3802**, and **3833** at `-ub 1024`; see the `-ub` section above.
 
 ### How these numbers were taken, and what it costs to trust them
 

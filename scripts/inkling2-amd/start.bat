@@ -4,10 +4,13 @@ rem configuration measured on this machine on 2026-11-29 -- 160.7 tok/s writing 
 rem of the drafts accepted (DFlash2 mean accept length 4.85 against 2.61 for DSpark).
 rem Same build and the same command line as the README section; only paths, port and context are variables.
 rem
-rem The batch sizes and draft count are the measured best for this card, not the defaults: -b 8192 -ub 2048 with five
-rem drafts read 136.39 tok/s against 134.87 for the defaults (-b 2048 -ub 1024, three drafts), with the same 7.4 ms a
-rem token. Do not raise -ub to 8192: its compute buffer is 3000 MiB instead of 355, and a 22k-token prompt then takes
-rem the server down (the fit leaves 15 % of the card free instead of 29 %).
+rem The ubatch is the one knob that moves prompt reading: -b 8192 -ub 1536 reads a 25,675-token prompt at 2,525 tok/s
+rem against 2,350 at -ub 2048 and 2,710 at -ub 1024 (262144 tier), and raw prefill with llama-bench reads pp8192
+rem 3,802 against 2,974 at 2048 and 3,833 at 1024. Writing was first compared only at -ub 2048 against 1024, which is
+rem why 2048 stood here; at 1536 writing is the same or better (122.6 against 112.0 tok/s at the 262144 tier, 105.0
+rem against 108.4 at 65536) so it wins on both sides. -ub 1024 buys another 7 % of prompt reading and loses 14 % of
+rem writing: use it for one-shot long documents. Do not raise -ub to 8192: its compute buffer is 3000 MiB instead of
+rem 355, and a 22k-token prompt then takes the server down (the fit leaves 15 % of the card free instead of 29 %).
 rem
 rem The KV cache follows the context: F16 up to 65536, q8_0/q8_0 at 131072, q8_0/q4_0 above. The asymmetric pair
 rem is what fits 262144 on a 24 GB card next to the vision encoder -- 22.3 GB dedicated, no spill. --spec-draft-n-ubatch
@@ -19,6 +22,7 @@ rem         start.bat 65536            another context
 rem         start.bat 65536 8081       another context and port
 rem         set INK_MODEL, INK_DRAFT, INK_MMPROJ before start.bat to use other files
 rem         set INK_NO_VISION=1        start without the vision encoder (frees about 0.33 GB)
+rem         set INK_UB=1024             another target ubatch (1536 is the default; 1024 reads prompts faster)
 setlocal
 
 set "CTX=%~1"
@@ -44,6 +48,8 @@ rem LLAMA_SERVER_LOG_REQUEST=1 prints one line per chat request (messages, conte
 set "LLAMA_SERVER_LOG_REQUEST=1"
 rem A client that asks for 1 token (a liveness probe) would have its answer cut after one token; raise it.
 set "LLAMA_SERVER_MIN_MAX_TOKENS=2048"
+rem Prompt-reading batch, see the header: 1536 is the measured best on both sides.
+if not defined INK_UB set "INK_UB=1536"
 
 if defined INK_MODEL (set "MODEL=%INK_MODEL%") else (set "MODEL=D:\software\llama_cpp\model\inkling2\Inkling-2-Mini-UD-Q4_K_XL-old.gguf")
 if defined INK_DRAFT (set "DRAFT=%INK_DRAFT%") else (set "DRAFT=D:\software\llama_cpp\model\inkling2\dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf")
@@ -100,7 +106,7 @@ if errorlevel 1 (
 rem The first stream holds the tokens and the sampling lines, the second the log of llama.cpp itself (that is where
 rem the device and the draft statistics go). The window is minimised; stop.bat closes it.
 echo starting llama-server -- context %CTX%, port %PORT%, KV %KVT%
-start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub 2048 %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" -md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU% %MMARG% --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
+start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" -md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU% %MMARG% --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
 
 rem The weights are 16.4 GiB and the drafter 384 MiB: a cold start needs about 30-60 s, so wait up to 240 s.
 set /a TRIES=0

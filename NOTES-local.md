@@ -258,6 +258,45 @@ What the re-measurement changed:
   down a column, never across tables.
 - The spread is not sampling noise alone: with greedy the generated length still differs between runs (EOS lands at a
   different token), and the decode average covers the whole generation.
+## The target ubatch is the prompt-reading knob (2026-11-29)
+
+The branch had stood on `-b 8192 -ub 2048` since 2026-11-26, chosen from a writing comparison alone: 136.39 tok/s
+against 134.87 for `-ub 1024`, with three drafts for the latter. Prompt reading was never part of that comparison,
+and it is where the ubatch actually pays.
+
+llama-bench, no drafter, `-b 8192`, RX 7900 XTX:
+
+| `-ub` | pp8192 | pp65536 |
+|---|---:|---:|
+| 512 | 3,252 | - |
+| 1024 | **3,833** | **3,015** |
+| 1536 | 3,802 | 2,599 |
+| 2048 | 2,974 | 2,378 |
+| 4096 | 3,005 | - |
+
+Through the server, DFlash2 with the vision encoder, one fixed 25,675-token prose prompt, three runs:
+
+| tier | `-ub` | prefill | writing |
+|---|---|---:|---:|
+| 65536 F16 | 2048 | 2,423 | 108.4 |
+| 65536 F16 | 1536 | **2,711** | 105.0 |
+| 262144 q8_0 K + q4_0 V | 2048 | 2,350 | 111.5 |
+| 262144 q8_0 K + q4_0 V | **1536** | 2,525 | **122.2** |
+| 262144 q8_0 K + q4_0 V | 1024 | 2,710 | 96.0 |
+
+The writing column is reproducible per value across independent rounds (the same accept rate and generation length
+come back), so the differences are not sampling noise, even though they come from the graph reshaping rather than
+from anything the ubatch promises. `-ub 1536` is now the default in `start.bat` (`INK_UB` overrides it); `-ub 1024`
+is the one-shot long-document setting.
+
+**Why this mattered more than the kernel work it replaced.** A prefill comparison against nib (`Chromadera/nib`, a
+native RDNA3 Inkling 2 engine) put this branch at 0.73-0.77x of its prompt reading across 8k-64k. The ubatch alone
+takes that to 0.83x without touching a kernel. The remaining kernel-level ideas were checked and closed: nib's
+merged gate+up needs `ffn_gate_up_exps`, which this GGUF already has, so `MUL_MAT_ID` already runs once for gate and
+up (`src/llama-graph.cpp:2733`); the experts are indexed by ids rather than gathered into a `[n_tokens*8, n_embd]`
+copy, and the top-k/sort runs on device. What is left of nib's advantage is tile shape, LDS swizzling and register
+discipline inside MMQ/MMID, which is a rewrite, not a patch.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
