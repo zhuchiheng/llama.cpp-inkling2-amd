@@ -7048,7 +7048,8 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
         key = "FUSED " + key + " x" + std::to_string(real);
     }
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
-        key += std::string(" ") + ggml_type_name(node->src[0]->type);
+        key += std::string(" ") + ggml_type_name(node->src[0]->type) +
+            " k" + std::to_string(node->src[0]->ne[0]) + " n" + std::to_string(node->src[0]->ne[1]);
     }
     if ((node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_FLASH_ATTN_EXT_BANDED) && node->src[1]) {
         // the key count of the call (the full-attention layers and the sliding-window ring apart)

@@ -801,6 +801,48 @@ above is the authority.
 to 15 % slower end to end; and `pp32768` now reads 2,910 tok/s, not 2,380, so the distance to the 3,968 of the reference
 implementation is +36 %, not +66 %.
 
+## Where the prompt time actually goes, measured per graph (2026-11-30, sixth experiment)
+
+Two things went wrong in every earlier profile of a long prompt, and both are fixed now.
+
+**The trace key hid the shape of a product.** `ggml-cuda.cu:7050` keyed `MUL_MAT` by weight type only, so the 288 dense
+Q8_0 projections of a graph landed in one bucket and the 320 F32 ones in another. The key now carries `k` and `n`, which
+is what turned the numbers below into something actionable.
+
+**A prompt is more than one graph, and the second one was never looked at.** With `-ub 1536` a 32,768-token prompt runs
+a 12,546-node graph (409.7 ms, the 1536-token batches) and then a 15,779-node graph (332.3 ms, the tail). Every earlier
+profile of this depth quoted only the first. The tail is 45 % of the prompt and it looks nothing like the first:
+
+| op | ms | share of the tail |
+|---|---:|---:|
+| FLASH_ATTN_EXT_BANDED q8_0, kv 32,768 (16 calls) | 78.9 | 23.7 % |
+| FLASH_ATTN_EXT f16, kv 2,560 (160) | 59.2 | 17.8 % |
+| MoE NVFP4 (44) | 46.3 | 13.9 % |
+| **CONT (394)** | **45.6** | **13.7 %** |
+| MUL_MAT f32 (320) | 28.4 | 8.5 % |
+| MUL_MAT q8_0 (289) | 24.5 | 7.4 % |
+
+**The 394 CONT are transposes, and they run at 30 % of memcpy speed.** One is `ggml_cont(ggml_permute(...))` of a
+2,304 x 1,536 F32 tensor (`src/models/inkling2.cpp:306`, the relative-bias path of the loop controller): 14.2 MB in and
+14.2 MB out in 116.4 us, i.e. 243 GB/s against the 800 GB/s a plain device-to-device copy reaches, 35.4 us for the same
+bytes. That path takes the scalar transposing kernel (`cpy.cu:523`, a 32x32 tile with `CUDA_CPY_BLOCK_ROWS = 8` rows per
+pass) because `can_be_transposed` only accepts `ne[3] == 1` and this tensor is 4-D, so it falls through to the
+`oob_check` variant. 45.6 ms of a 332.3 ms graph for a permutation is the single cheapest target found so far: either
+extend `can_be_transposed` to the 4-D case or run it on the tiled kernel.
+
+**Dense Q8_0 is not worth chasing any more.** Per shape, in the tail graph: `2304x3072` (96 calls) runs at 133 % of the
+int8 peak, `2304x1024` (96) at 83 %, `3072x2304` (48) at 133 %, `2304x384` (48) at 50 %; the whole group is 23.8 ms of
+332.3 (7 %). The utilisation above 100 % is not a bug: the per-tensor FLOP count of the GGUF over-counts because only
+one ubatch runs per call, and at M = 1536 the group lands at 41 to 45 % of peak, which matches the earlier estimate. So
+the 34 % of the weights that are Q8_0 are already near the roofline and the "dense Q8_0 is the bigger pool" idea from
+the handover is wrong for this branch.
+
+**The int8 peak of gfx1100 is 145 TOPS, the same as its FP16 rate.** Measured with
+`scripts/inkling2-amd/wmma_peak_i8.cpp` (16x16x16 i8, `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`, 100,000 dependent
+iterations, 16 accumulators): 145 TOPS against 143 TFLOPS for FP16. An earlier reading of 72 TOPS was this benchmark
+counting each call as k = 8 instead of k = 16, and it made the dense group look like 200 % of peak, which is what
+eventually caught the error.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
