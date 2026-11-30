@@ -677,6 +677,10 @@ op; the split-buffer and prefetch variants are not.
 
 ### In place dequantization: -8.9 % on the far op, and what the 8.9 % says (2026-11-30, third experiment)
 
+> Superseded in part: the end to end numbers below are the fast arm of a 25 % spread, see the Correction near the end of
+> this file. The op level measurement and the two negative conclusions (bytes are not the limit, a second instantiation
+> costs 6.7 %) stand.
+
 The far op reads F16 copies of a q8_0 K and a q4_0 V because `launch_fattn` converts the whole cache on every call
 (`fattn-common.cuh:1150-1212`), so it moved 5.9 GB per op at 30,720 keys where the quantized cache is 2.4 GB. The copy is
 now skipped for the far op: `flash_attn_ext_f16_load_tile_deq` has one thread turn one 32-value block into the same F16
@@ -717,6 +721,53 @@ kernel, and a graph allocates before any launch: one layer's F16 K and V copies 
 at 145k and 1.07 GB at 262144, and they are still reserved. Shrinking that needs the same decision on both sides, and the
 decision currently depends on the dispatch (the in-place path needs a single chunk along D, i.e. the GQA-3 configs), so
 this change saves bytes on the bus but not VRAM yet.
+
+### Correction: the in-place dequantization does not survive a controlled A/B (2026-11-30, evening)
+
+The three runs above (2,113 / 2,123 / 2,125 tok/s against 1,891 / 2,003 / 2,009 for the F16 copy) looked like +5 to
++12 %. They are not. A controlled A/B of one binary, both orders, reads
+
+| order | DEQ=0 | DEQ=1 |
+|---|---:|---:|
+| 0 then 1 | 1,997 | 1,877 |
+| 1 then 0 | 1,998 | 1,703 |
+
+so the in-place path is **6 to 15 % slower end to end at 145,000 tokens**. The tell: `DEQ=0` reproduces to 0.1 % (1,997 /
+1,998 / 1,997) while `DEQ=1` spread over 25 % across the day (1,703 to 2,123), so the earlier "win" was the fast arm of
+that spread. At 32,768 tokens it is worse too: 2,880 / 2,882 against 2,242 / 2,166, about -24 %, reproduced in both
+orders.
+
+At the op level it is still faster, and that is what makes the result useful: in one traced pair the far op went 8,407 ->
+7,662 us while `FUSED RMS_NORM x2` went 784 -> 909 us and `CONT` 2,703 -> 3,384 us in the same pair. The in-place path
+issues eight times more load instructions per tile (sixteen two-byte loads per 32-value block against two 16-byte loads),
+so it raises load-unit and power pressure and the rest of the graph pays for it. On a card behind an OCuLink link that
+trade loses.
+
+The default is therefore **off**: `GGML_CUDA_INK2_FA_DEQ=1` turns the path back on, `=2` also prints which op took it.
+The code stays, because the far op itself is 8.9 % faster and a machine with a different power envelope may collect that
+without losing it elsewhere, and because the depth gate (`n_kv >= 32768`) and the `ncols == 96` gate are now in place for
+whoever tries again. Measured with no variable set: the path is inert and prompt reading is unchanged (a run reads 2,911
+against 2,910 at 32,768 tokens).
+
+**Lesson for the next measurement.** At this depth the run-to-run spread of one setting (25 %) is larger than any effect
+measured today. Every A/B here needs both orders and a repeated pair, and the arm that reproduces is worth more than the
+mean: the stable arm of this pair was the *baseline*, which is what eventually caught the false positive.
+
+### Two more tile-shape negatives: 48 queries per tile and occupancy 2 (2026-11-30, fourth experiment)
+
+The fit above says the per-tile part of the far op is a third of it, so a third step of the tile width (48 queries per
+tile, 144 columns, 288 threads, `GGML_CUDA_INK2_FA_RDNA_144 = 288,1,64,64,64,64,1,true`) should have bought another
+6.5 %. It does not: two pairs in both orders read **2,837 and 2,846 with 48 queries against 2,941 and 2,943 with 32**
+(-3.4 %), and the far op at 30,720 keys goes from 7,396 to 10,487 us. The 144-column config needs a 39 KB combine buffer
+against 26 KB, which is the most likely reason, but it was not investigated further: the step is removed again and the
+dispatch keeps 16 and 32 (the comment at `fattn.cu:266` records the measurement).
+
+Occupancy 2 for the 96-column config (`192,2,...` instead of `192,1,...`, i.e. `__launch_bounds__` allowing two CTAs per
+CU) is **2,169 and 2,279 against 2,944 and 2,943 tok/s, about -25 %**: the register cap that comes with the hint costs far
+more than the extra resident CTA can win, and the figures reproduce (0.05 % between the two runs that reverted it). So
+that config stays at one block per CU.
+
+Both numbers were taken with the in-place dequantization on, `-p 32768 -ub 1536`, q8_0 K with q4_0 V.
 
 ## What did not help
 

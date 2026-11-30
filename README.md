@@ -175,9 +175,9 @@
 > 深档（145,267 token，同为 `-ub 2048`）prefill **1704 → 1846**（+8.3%）：far 注意力的 tile 宽度改成按深度自适应
 > （`n_kv ≥ 16384` 且单批 ≥ 1024 token 时每个 tile 装 32 个 query，短环仍用 16）。decode 不受影响，该路径的 query 数
 > 远小于 1024，不会走宽 tile。做法与数据见 `NOTES-local.md`「The deep-context attention kernel is at the MMA roofline」。
-> 同日另一项默认改动：far 注意力直接读 q8_0 K / q4_0 V 反量化到共享内存，不再每次把整份缓存复制成 F16（`GGML_CUDA_INK2_FA_DEQ=0`
-> 可关）。llama-bench 上 far op −8.9%、pp145000 +5~12%，困惑度不变。注意：F16 复本仍按旧口径预留显存（`fattn.cu:917` 的
-> 分配尺寸早于执行决定），所以这一步省的是带宽，不是显存。
+> far 注意力「直接读 q8_0 K / q4_0 V 反量化」这条路径**默认关闭**（`GGML_CUDA_INK2_FA_DEQ=1` 才开）：单看该算子快 8.9%，
+> 但每个 tile 多出 8 倍的载入指令，端到端 pp145000 反而慢 6~15%、pp32768 慢 24%（两个顺序都复现）。原因与数据见
+> `NOTES-local.md` 的「Correction」一节；代码保留给功耗特性不同的机器。
 >
 > ## 视觉（可选，约 0.33 GB）
 >
@@ -499,9 +499,9 @@ For 196608: `-c 196608` and only `INKLING2_DRAFT_KV_WINDOW=32768` (4 heads per g
 prompt set the two variables first (`set INKLING2_DRAFT_KV_WINDOW=32768`).
 
 - Measured on this machine, prose summary prompt, DFlash2: prefill 2388 tok/s at a 25675-token prompt, 1846 at 145267
-  (that cell was re-measured on 2026-11-30 with the adaptive far-attention tile width, and read 1704 before it; both
-  of those changes are in by default and llama-bench reads another 5 to 12 % at 145,000 tokens from the second one,
-  see NOTES-local.md -- the server cells predate it and this card drifts by 6 % between runs), 1234 at 1739 -- the
+  (that cell was re-measured on 2026-11-30 with the adaptive far-attention tile width and read 1704 before it, see
+  NOTES-local.md; this card drifts by up to 25 % between runs at that depth, so read single pairs with care),
+  1234 at 1739 -- the
   first request of a fresh process warms the kernels;
   decode 106.8 / 112.2 / **81.2** tok/s at
   those depths. Same prompt and depths with DSpark: 97.9 /
@@ -648,7 +648,7 @@ behaviour of one change, for A/B tests and bisection.
 | `GGML_CUDA_INK2_FA_LIVE=0` | on | no skip of the fully masked K/V blocks (`=2`: host check of the block bits, debug, needs `GGML_CUDA_DISABLE_GRAPHS=1`) |
 | `GGML_CUDA_INK2_FA_GQA3=n` | 32, wide only at depth | queries per tile of the 3-head flash-attention tiles: 32 for prompt batches of 1024 tokens or more against a prefix of 16384 keys or more, 16 otherwise (the 2,560-cell sliding-window ring), which is worth 4.6 % of prompt reading at 65536 tokens and 7.7 % at 145000; `=16` forces the narrow tile everywhere, `=0` back to 4 heads per tile with a padding column |
 | `GGML_CUDA_DISABLE_BANDED_MMA=1` | off | (from #386, NVIDIA) no tensor-core banded kernel |
-| `GGML_CUDA_INK2_FA_DEQ=0` | on | the far op reads the q8_0 K and the q4_0 V of the cache in place instead of through an F16 copy of the whole cache (RDNA3, head size 128, GQA ratio 3): -8.9 % on that op and +5 to +12 % of prompt reading at 145,000 tokens; a q8_0 V keeps its copy |
+| `GGML_CUDA_INK2_FA_DEQ=1` | off | the far op reads the q8_0 K and the q4_0 V of the cache in place instead of through an F16 copy of the whole cache (RDNA3, head size 128, GQA ratio 3, 32k keys or more): that op is 8.9 % faster but prompt reading drops 6 to 15 % at 145,000 and 24 % at 32,768, because the extra load instructions cost the rest of the graph more than the saved bytes, see NOTES-local.md. Kept for other power envelopes |
 | `INKLING2_DSPARK_HEADC=0` | on | no precomputed drafter head: one product with the output matrix per drafted position |
 | `INKLING2_DSPARK_DEV=0` | on | drafter features through host copies |
 | `INKLING2_DSPARK_DEVSEL=0` | on | the drafting graph builds the logits of the drafted positions again and the host samples them (same drafts, slower) |

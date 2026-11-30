@@ -1135,9 +1135,11 @@ void launch_fattn(
     // local (RDNA3): the far op reads a q8_0 K and a q4_0 V in place instead of through an F16 copy of the whole cache
     // (see flash_attn_ext_f16_load_tile_deq); only the packed row layout of the cache is supported, and the kernel asks
     // for it through its own config below.
+    // off by default: the far op is 8.9 % faster with it, but the extra load instructions cost the rest of the graph
+    // more than that, see the correction in NOTES-local.md
     static const bool deq_enabled = []() {
         const char * e = getenv("GGML_CUDA_INK2_FA_DEQ");
-        return !(e && e[0] == '0');
+        return e && e[0] != '0';
     }();
     // the cache packs one row of D values per key and head; the head block may be key-major (nb[1] == row) or packed
     // into the key block (nb[2] == row, the layout llama.cpp allocates), the kernel takes the strides from the tensor
@@ -1145,9 +1147,12 @@ void launch_fattn(
         const size_t row = ggml_row_size(t->type, t->ne[0]);
         return t->nb[1] == row || t->nb[2] == row;
     };
-    const bool deq_k = deq_ok && deq_enabled && K->type == GGML_TYPE_Q8_0 && deq_layout_ok(K);
+    // only where the cache no longer fits the 96 MB Infinity Cache: below that the F16 copies are nearly free and the
+    // extra load instructions of the in-place path cost more than they save (see NOTES-local.md)
+    const bool deq_deep = deq_ok && deq_enabled && K->ne[1] >= 32768;
+    const bool deq_k = deq_deep && K->type == GGML_TYPE_Q8_0 && deq_layout_ok(K);
     // q4_0 only: a q8_0 V would need a second instantiation of the tile loader, which slows the kernel down 6.7 %
-    const bool deq_v = deq_ok && deq_enabled && !V_is_K_view && V->type == GGML_TYPE_Q4_0 && deq_layout_ok(V);
+    const bool deq_v = deq_deep && !V_is_K_view && V->type == GGML_TYPE_Q4_0 && deq_layout_ok(V);
     const int32_t deq_kv = (deq_k ? 1 : 0) | (deq_v ? 4 : 0);
     const bool f16_K = need_f16_K && !deq_k;
     const bool f16_V = need_f16_V && !deq_v;

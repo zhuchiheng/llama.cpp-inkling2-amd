@@ -726,7 +726,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     // local (RDNA3): in-place dequantization of a quantized cache, see flash_attn_ext_f16_load_tile_deq. Needs one chunk
     // along D for both K and V so that the tile is a plain dequantization of the rows it loads.
-    constexpr bool deq_capable = DKQ == 128 && DV == 128 && (ncols == 48 || ncols == 96) && !use_sparse &&
+    constexpr bool deq_capable = DKQ == 128 && DV == 128 && ncols == 96 && !use_sparse &&
         !V_is_K_view && DKQp/2 == nbatch_K2 && DVp == 2*nbatch_V2;
     const bool deq_k = deq_capable && (deq_kv & 1) != 0;
     const bool deq_v = deq_capable && (deq_kv & 4) != 0;
@@ -2528,7 +2528,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     // local (RDNA3): the configs that read a quantized cache in place instead of through an F16 copy, see
     // flash_attn_ext_f16_load_tile_deq and launch_fattn
-    constexpr bool deq_cfg = DKQ == 128 && DV == 128 && (ncols == 48 || ncols == 96);
+    constexpr bool deq_cfg = DKQ == 128 && DV == 128 && ncols == 96;
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     // local: the kernel skips the fully masked K/V blocks of the far op with single-stage loading, see flash_attn_ext_f16
