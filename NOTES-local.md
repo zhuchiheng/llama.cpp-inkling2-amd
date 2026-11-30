@@ -769,6 +769,38 @@ that config stays at one block per CU.
 
 Both numbers were taken with the in-place dequantization on, `-p 32768 -ub 1536`, q8_0 K with q4_0 V.
 
+## The expert kernel, measured for the first time (2026-11-30, fifth experiment)
+
+Every tile-shape question about `ink2_moe_f16` has been guessed until now, because `llvm-objdump --resource-usage` does not
+exist in ROCm 6.4 and nothing in the branch reported what the compiler produced. `GGML_CUDA_INK2_KSTATS=1` now prints
+registers, static shared memory and spill bytes per instance through `hipFuncGetAttributes`, once, on the first expert
+product; with no variable set it is inert (checked: zero lines on a default run).
+
+| instance | regs | LDS | spill | threads |
+|---|---:|---:|---:|---:|
+| NVFP4, situ, one buffer, 96 | 150 | 32,256 B | 0 | 256 |
+| NVFP4, no situ, one buffer, 96 | 151 | 32,256 B | 0 | 256 |
+| NVFP4, situ, one buffer, 64 | 117 | 27,648 B | 0 | 256 |
+| NVFP4, situ, two buffers, 64 | 122 | 55,296 B | 0 | 256 |
+| Q8_0, situ, one buffer, 96 | 150 | 32,256 B | 0 | 256 |
+| Q5_K, situ, one buffer, 96 | 164 | 32,256 B | 0 | 256 |
+
+Three things follow. **Spill is zero everywhere**, so the precondition for any tile-shape work holds. **Registers are 150
+to 165** where the reference implementation of the same idea runs 112 to 140, i.e. there is headroom to recover. And the
+shared memory of the 96-token shape is exactly `(TM + TN)*LD*2 = (128 + 96)*144 = 32,256 B`, so against 64 KB per CU two
+blocks fit and three do not: a shape below 21,845 B is what a smaller tile would have to reach, which is the same
+conclusion the cross-check with the reference implementation reached, now from our own build.
+
+**The occupancy API is not usable for this on ROCm.** It reports 786,432 B of LDS per CU, twelve times the hardware, and it
+returns 2 blocks for a block whose 150 registers and 256 threads cannot fit twice in the 65,536 registers of a CU. The
+column stays in the output, marked unreliable, because on other backends it is the right number; here the LDS arithmetic
+above is the authority.
+
+**Corrections to the handover this came from**, so the next reader does not inherit them: the branch is at `2e0d58c`, not
+`8d78c8b`, and the in-place dequantization it reports as +5 to +12 % is off by default after a controlled A/B showed it 6
+to 15 % slower end to end; and `pp32768` now reads 2,910 tok/s, not 2,380, so the distance to the 3,968 of the reference
+implementation is +36 %, not +66 %.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

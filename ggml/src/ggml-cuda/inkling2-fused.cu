@@ -2747,6 +2747,70 @@ static __global__ void __launch_bounds__(INK2_MOE_NT, 2) ink2_moe_f16(
 #endif // defined(RDNA3)
 }
 
+// Resource report of the expert kernels: registers, static shared memory and spill bytes, one line per ink2_moe_f16
+// instance. GGML_CUDA_INK2_KSTATS=1 prints it once on the first expert product of the process, unset or 0 prints nothing.
+// The tile shape of that kernel is decided by shared memory: one buffer needs (TM + TN)*LD*2 bytes, 32,256 B with 96-token
+// tiles and 27,648 B with 64, against 64 KB per CU on gfx1100, so two blocks of the 96-token shape fit and three do not. A
+// shape below 21,845 B is what a smaller tile would have to reach for three. spill must stay 0: a non-zero value means the
+// VGPRs went to scratch, and no tile-shape work is worth doing before that is fixed.
+// The blocks per CU of the occupancy API is printed for completeness, not to be trusted: on this ROCm it reports 786,432 B
+// of LDS per CU, twelve times the hardware, and it returns 2 for a block whose 150 registers and 256 threads cannot fit
+// twice in the 65,536 registers of a CU. Use the LDS arithmetic above.
+static void ink2_kstats_one(const char * name, const void * fn, const int threads) {
+#if defined(__HIP_PLATFORM_AMD__) // vendors/hip.h maps most cuda names, but not these two
+    hipFuncAttributes a;
+    const bool got = hipFuncGetAttributes(&a, fn) == hipSuccess;
+#else
+    cudaFuncAttributes a;
+    const bool got = cudaFuncGetAttributes(&a, fn) == cudaSuccess;
+#endif
+    if (!got) {
+        fprintf(stderr, "ink2 kstats %-32s (attributes unavailable)\n", name);
+        return;
+    }
+    int blocks = -1;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, threads, 0) != cudaSuccess) {
+        blocks = -1;
+    }
+    // blocks: the occupancy API overstates the LDS of a CU on this ROCm, see the note above
+    fprintf(stderr, "ink2 kstats %-32s regs %3d  lds %6d B  spill %6d B  thr %3d  blocks/CU %d (api, unreliable)\n",
+            name, a.numRegs, (int) a.sharedSizeBytes, (int) a.localSizeBytes, threads, blocks);
+}
+
+static void ink2_kstats() {
+    static const bool done = []() {
+        const char * e = getenv("GGML_CUDA_INK2_KSTATS");
+        if (!e || atoi(e) == 0) {
+            return true;
+        }
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            fprintf(stderr, "ink2 kstats: %s, %d CU; block %d threads, TM %d rows, LD %d halves\n",
+                    p.name, p.multiProcessorCount, INK2_MOE_NT, INK2_MOE_TM, INK2_MOE_LD);
+        }
+#define INK2_KSTATS(W, S, L, N) ink2_kstats_one("moe<" #W "," #S "," #L "," #N ">", (const void *) &ink2_moe_f16<W, S, L, N>, INK2_MOE_NT)
+        INK2_KSTATS(GGML_TYPE_NVFP4, true,  true,  96);
+        INK2_KSTATS(GGML_TYPE_NVFP4, false, true,  96);
+        INK2_KSTATS(GGML_TYPE_NVFP4, true,  true,  64);
+        INK2_KSTATS(GGML_TYPE_NVFP4, false, true,  64);
+        INK2_KSTATS(GGML_TYPE_NVFP4, true,  false, 64);
+        INK2_KSTATS(GGML_TYPE_NVFP4, false, false, 64);
+        INK2_KSTATS(GGML_TYPE_Q8_0,  true,  true,  96);
+        INK2_KSTATS(GGML_TYPE_Q8_0,  false, true,  96);
+        INK2_KSTATS(GGML_TYPE_Q8_0,  true,  false, 64);
+        INK2_KSTATS(GGML_TYPE_Q8_0,  false, false, 64);
+        INK2_KSTATS(GGML_TYPE_Q5_K,  true,  true,  96);
+        INK2_KSTATS(GGML_TYPE_Q5_K,  false, true,  96);
+        INK2_KSTATS(GGML_TYPE_Q5_K,  true,  false, 64);
+        INK2_KSTATS(GGML_TYPE_Q5_K,  false, false, 64);
+#undef INK2_KSTATS
+        return true;
+    }();
+    (void) done;
+}
+
 // one launch of ink2_moe_f16 for weights of type t. NVFP4: one shared-memory buffer (see ink2_moe_f16; ~4 % faster prompt reading
 // on RDNA3), GGML_CUDA_INK2_MOE_LDS1=0 restores two; with one buffer tiles of 96 tokens; Q8_0 / Q5_K the same unless
 // GGML_CUDA_INK2_MOE_Q_TN96=0 (two buffers, 64 tokens)
@@ -2754,6 +2818,7 @@ static void ink2_moe_launch(const ggml_type t, const bool situ, const int tw, co
         const char * W, const half * X, const int32_t * ids_src1, const int32_t * ids_dst, const ggml_cuda_mm_id_tile_spec * tile_spec,
         float * dst, const float * x_scale, const int64_t nb01, const int64_t nb02, const int64_t s1, const int K, const int n_ff,
         const float beta, const float lb, const bool small_n, half * dst_h) {
+    ink2_kstats();
     const auto launch = [&](auto kernel) {
         kernel<<<grid, INK2_MOE_NT, 0, stream>>>(W, X, ids_src1, ids_dst, tile_spec, dst, x_scale, nb01, nb02, s1, K, n_ff, beta, lb,
             small_n, dst_h);
