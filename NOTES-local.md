@@ -652,6 +652,72 @@ read 0 us next to a reported 24,750 tok/s, i.e. it measured nothing, so deep pro
 llama-bench repeats inside one process are stable to 0.6 %, while runs that reload the model differ by more than 10 %,
 so any A/B here has to be interleaved in one process.
 
+### The far op is bound by bytes, not by barriers (2026-11-30, second experiment)
+
+The plan for this round was a hand-written K/V double buffer, because `nstages` is 1 or 0 on RDNA and a CTA waits on
+every K/V block. A cheaper probe falsified the premise first: the same deep profile with `nbatch_fa` 128 instead of 64
+(compile-time config, `INK_CMAKE=-DGGML_CUDA_INK2_FA_RDNA_96:STRING=192,1,128,64,64,64,1,true` in a separate build
+directory) leaves the far op where it was:
+
+| n_kv | nbatch_fa = 64 | nbatch_fa = 128 |
+|---:|---:|---:|
+| 26,112 | 6,957 us | 6,959 us |
+| 29,184 | 7,772 us | 7,789 us |
+| 30,720 | 8,178 us | 8,213 us |
+
+`pp32768` reads 2,684 against 2,678 tok/s. Halving the number of K blocks (four `__syncthreads` each) and doubling the
+size of every load phase changes nothing, so the single-stage pipeline is not what holds the op back: the loads already
+stream, and the two thirds compute floor of the fit above is MMA with its own overhead.
+
+That leaves the bytes themselves. The kernel reads F16 copies of a q8_0 K and a q4_0 V, because `launch_fattn` converts
+the whole cache on every call (`fattn-common.cuh:1150-1212`), so one far op at 30,720 keys moves 5.9 GB. Reading the
+quantized cache in place would move 2.4 GB (2.45x), and drop the conversion (145 MB per call, plus about 0.5 GB of VRAM
+at 145k). Between the 6.6 ms compute floor and a pure-bytes 3.4 ms, in-kernel dequantization is what is left for this
+op; the split-buffer and prefetch variants are not.
+
+### In place dequantization: -8.9 % on the far op, and what the 8.9 % says (2026-11-30, third experiment)
+
+The far op reads F16 copies of a q8_0 K and a q4_0 V because `launch_fattn` converts the whole cache on every call
+(`fattn-common.cuh:1150-1212`), so it moved 5.9 GB per op at 30,720 keys where the quantized cache is 2.4 GB. The copy is
+now skipped for the far op: `flash_attn_ext_f16_load_tile_deq` has one thread turn one 32-value block into the same F16
+tile the loader above produces, so the LDS layout, the `ldmatrix` reads and the MMA are untouched and the arithmetic
+mirrors the convert kernels (q8_0 scales in F16, q4_0 in F32). It is gated on RDNA3, the two GQA-3 configs, a q8_0 K with
+a q4_0 V and the packed row layout of the cache; `GGML_CUDA_INK2_FA_DEQ=0` turns it off.
+
+| | F16 copy | in place |
+|---|---:|---:|
+| far op, 30,720 keys | 8,407 us | **7,662 us (-8.9 %)** |
+| pp32768 | 2,665 tok/s | **2,705 (+1.5 %)** |
+| pp145000 | 2,009 tok/s | **2,113 (+5.5 %)** |
+| pp145000, second pair | 1,891 tok/s | **2,123 (+12.3 %)** |
+| pp145000, default env (no variable set) | 1,891 to 2,009 | **2,125** |
+
+Perplexity is unchanged (3.0069 +/- 0.06365 either way, and 3.0102 for a q8_0 V), as expected from mirroring the convert
+kernels. The default path also survived a smoke test without any `GGML_CUDA_INK2_FA_*`
+variable set once the diagnostic print stopped dereferencing a null `getenv`, which the earlier runs had missed because
+they always set the variable: that run reads 2,125 tok/s, so the path is on by default and costs nothing when the
+types do not match. Two things to keep in mind when reading the table: the baseline of that benchmark drifts by 6 % between runs
+(1,891 to 2,009 for the same binary) while the in-place path reproduced to 0.5 %, so the gain is somewhere between +5 %
+and +12 % rather than a single number, and the cache layout matters: `nb[1]` is 1,088 B for this cache, i.e. eight 136 B
+rows per key block (`nb[2] == ggml_row_size`), which is what the first attempt of the day got wrong and why it measured
+nothing.
+
+**The 2.45x fewer bytes bought 8.9 %.** With the block-size sweep that is the second independent signal that the far op is
+neither bandwidth bound nor barrier bound: what is left is the MMA issue rate plus the softmax and the relative bias per
+key. The remaining lever inside this kernel is the tile shape (ncols1 = 48, about -6.5 % by the fit), not the memory
+path.
+
+**A second instantiation of the tile loader costs 6.7 %.** With a q8_0 V dequantized in place too (a two way branch at
+the V load), pp145000 fell from 2,113 to 1,971 against an unchanged 2,009 baseline, so a q8_0 V keeps the F16 copy
+(`deq_kv` bit 1 is unused). Worth remembering before adding a third variant of anything in that loop.
+
+**The VRAM that the copies held is not freed.** They live in the op's extra data, which
+`ggml_cuda_flash_attn_ext_get_alloc_size` (`fattn.cu:917`) sizes from `need_f16_K`/`need_f16_V`, both true for the MMA
+kernel, and a graph allocates before any launch: one layer's F16 K and V copies are `n_kv*n_head_kv*D*2` bytes each, 594 MB
+at 145k and 1.07 GB at 262144, and they are still reserved. Shrinking that needs the same decision on both sides, and the
+decision currently depends on the dispatch (the in-place path needs a single chunk along D, i.e. the GQA-3 configs), so
+this change saves bytes on the bus but not VRAM yet.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

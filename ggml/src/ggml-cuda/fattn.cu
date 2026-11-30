@@ -987,7 +987,9 @@ static __global__ void __launch_bounds__(INK2_FQ_NW*WARP_SIZE, 2) ink2_fattn_q8_
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
-        const int32_t nb31, const int64_t nb32, const int64_t nb33) {
+        const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const int32_t deq_kv) {
+    GGML_UNUSED(deq_kv);
 #if defined(RDNA3)
     constexpr int D = INK2_FQ_D, NW = INK2_FQ_NW, C = INK2_FQ_C, NC = T*G;
     GGML_UNUSED_VARS(KV_max_ptr, KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31);

@@ -40,7 +40,8 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+                            const int32_t deq_kv);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1094,7 +1095,8 @@ template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool live_blocks = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool live_blocks = false,
+    const bool deq_ok = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1130,8 +1132,39 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
+    // local (RDNA3): the far op reads a q8_0 K and a q4_0 V in place instead of through an F16 copy of the whole cache
+    // (see flash_attn_ext_f16_load_tile_deq); only the packed row layout of the cache is supported, and the kernel asks
+    // for it through its own config below.
+    static const bool deq_enabled = []() {
+        const char * e = getenv("GGML_CUDA_INK2_FA_DEQ");
+        return !(e && e[0] == '0');
+    }();
+    // the cache packs one row of D values per key and head; the head block may be key-major (nb[1] == row) or packed
+    // into the key block (nb[2] == row, the layout llama.cpp allocates), the kernel takes the strides from the tensor
+    const auto deq_layout_ok = [](const ggml_tensor * t) {
+        const size_t row = ggml_row_size(t->type, t->ne[0]);
+        return t->nb[1] == row || t->nb[2] == row;
+    };
+    const bool deq_k = deq_ok && deq_enabled && K->type == GGML_TYPE_Q8_0 && deq_layout_ok(K);
+    // q4_0 only: a q8_0 V would need a second instantiation of the tile loader, which slows the kernel down 6.7 %
+    const bool deq_v = deq_ok && deq_enabled && !V_is_K_view && V->type == GGML_TYPE_Q4_0 && deq_layout_ok(V);
+    const int32_t deq_kv = (deq_k ? 1 : 0) | (deq_v ? 4 : 0);
+    const bool f16_K = need_f16_K && !deq_k;
+    const bool f16_V = need_f16_V && !deq_v;
+
+    // GGML_CUDA_INK2_FA_DEQ=2 prints which op took the in-place path (diagnostic)
+    static const bool deq_verbose = []() {
+        const char * e = getenv("GGML_CUDA_INK2_FA_DEQ");
+        return e && e[0] == '2';
+    }();
+    if (deq_verbose) {
+        fprintf(stderr, "ink2 deq: kv %d ok %d, K nb1 %zu row %zu, V nb1 %zu row %zu, n_kv %d\n", deq_kv, int(deq_ok),
+            (size_t) K->nb[1], (size_t) ggml_row_size(K->type, K->ne[0]),
+            (size_t) V->nb[1], (size_t) ggml_row_size(V->type, V->ne[0]), int(K->ne[1]));
+    }
+
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, f16_K, f16_V);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
@@ -1147,7 +1180,7 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    if (f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -1175,7 +1208,7 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;
@@ -1473,7 +1506,8 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        deq_kv
     );
     CUDA_CHECK(cudaGetLastError());
 
