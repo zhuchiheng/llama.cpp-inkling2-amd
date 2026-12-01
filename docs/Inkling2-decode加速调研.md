@@ -4,6 +4,10 @@
 > **本机基线**：RX 7900 XTX 24GB（gfx1100，eGPU over OCuLink）/ Ryzen 7 8845H / 32GB DDR5 / Windows 11 / HIP SDK 6.4。
 > **当前成绩**：**136.39 tok/s**（DSpark n=5，接受率 66.2%），无投机 89.4，prefill 3266 tok/s。
 >
+> **2026-11-30 实测更新**：上面这行是 11 月 27 日的数据，已过期。当前默认是 **DFlash2**（`-ub 1536`），
+> 计数型 prompt 上 155–168 tok/s、接受率 78.9%；prefill 在 32,768 token 上 2,897–2,910 tok/s。
+> 本文 §0.0 的配置速览、§2.1 的无损采样结论、§3.2 的 CONT 归因都已被实测推翻或修正，见 §0.3。
+>
 > 本文合并自四轮调研：本机现状盘点、外部仓库扫描、代码审计、三份社区方案对比。
 > 按主题组织，同类内容归并；所有数据、代码位置、实测记录均保留。
 >
@@ -34,17 +38,17 @@
 
 | 项 | 当前值 | 出处 |
 |---|---|---|
-| **投机类型** | **`--spec-type draft-dspark`**（不是 DFlash2） | `NOTES-local.md` §J10 |
-| drafter 文件 | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | 同上 |
-| `n_max` | 5 | 同上 |
-| `-b` / `-ub` | 8192 / 2048 | 同上 |
-| 上下文 | `-c 32768 -np 1` | 同上 |
+| **投机类型** | **`--spec-type draft-dflash2`**（2026-11-30 起为默认；旧表写的 DSpark 已不是默认） | `scripts/inkling2-amd/start.bat` |
+| drafter 文件 | `dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` | 同上 |
+| `n_max` / `n_ubatch` | 5 / 512（65536 档）或 256（131072 档以上） | 同上 |
+| `-b` / `-ub` | 8192 / **1536**（不是 2048；`-ub 1536` 在读写两侧都更快） | `NOTES-local.md` |
+| 上下文 | `-c 262144`（默认档；`start.bat 65536` 可切换） | 同上 |
 | 温度 | 1.0 | 同上 |
 | 采样 | `--backend-sampling` | 同上 |
-| 权重 | `Inkling-2-Mini-UD-Q4_K_XL-mainline.gguf`（专家实际 NVFP4） | `NOTES-local.md` §"RustingStrata 待办" |
-| **成绩** | **136.39 tok/s**（接受率 66.2%），无投机 89.4，prefill 3266 | §J10 |
+| 权重 | `Inkling-2-Mini-UD-Q4_K_XL-old.gguf`（arch `inkling2`；专家实际 NVFP4） | 同上 |
+| **成绩** | 计数 prompt **155–168 tok/s**（接受率 78.9%、mean len 4.85）；prefill 32,768 token 上 **2,897–2,910 tok/s** | 本机实测 2026-11-30 |
 
-**DFlash2 已实现但未设为默认。** 它在这张卡上更好（计数 prompt 155–168 vs 134–136），但需要显式切换 + `maternion/Inkling-2-Mini-DFlash2-GGUF` 的 drafter。详见 §5.1。
+**DSpark 现在是备选**：同一批 prompt 上 134–136 tok/s（接受率 66.2%），DFlash2 在三个深度档位分别 +9% / +9% / +21%。切换方式：`--spec-type draft-dspark -md dspark-...gguf`。详见 §5.1。
 
 ### 0.1 最重要的一条
 
@@ -58,15 +62,17 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 
 参数名 `--spec-draft-sampling probabilistic`。代码显示这是**完整实现，不是实验代码**（详见 §2.1）。
 
-早期调研曾把「移植无损采样」列为 P0，实际它只是加一个参数。
+**但 2026-11-30 实测它是负收益，不要开**：接受率 36.3 → 51.3 %，decode 却从 82.2 掉到 41.3 tok/s（三种 prompt
+合计 −48.5 %）。原因是 `speculative.cpp:1605` 的 `all_outputs` 被强制为真，每个 block 位置都要出 logits。
+细节与数据见 §2.1.4。
 
 ### 0.2 总排序
 
 | 优先级 | 项目 | 预期收益 | 风险 | 依据强度 | 章节 |
 |---|---|---|---|---|---|
-| **P0** | `--spec-draft-sampling probabilistic` | 接受率 66.2% → ? | 无 | 代码已核实，完整实现 | §2.1 |
+| ~~P0~~ | ~~`--spec-draft-sampling probabilistic`~~ **已实测否决** | 接受率 36.3→51.3%，但 decode **−48.5%** | — | 实测（§2.1.4） | §2.1 |
 | **P0** | **换 hot31k 降维 drafter** | 混合 prompt +6.3%（他人实测） | 低（只换文件） | **仓库已支持 `d2t`** | **§2.0** |
-| **P1** | **五种 ngram 逐个测 + 扫 `ngram-mod` 参数** | 未知，**打平线只需 20% 接受率** | 无 | Strata 的「无效」结论不适用（验证行成本差 4 倍） | **§2.2** |
+| ~~P1~~ | ~~五种 ngram 逐个测~~ **已实测，有一项胜出** | **`ngram-mod` + `n_min=0`：合计 +7.9%**（默认 `n_min=48` 只有 −0.4%） | 无 | 实测（§2.2.6） | **§2.2** |
 | **P1** | **自造中文/代码词表** | 未知，可能超过 +6.3% | 低 | 脚本已给 | **§2.0.4** |
 | **P2** | 修 `mix_rows` 非融合路径 | 验证批 −1~2 ms/token | 低 | 代码已核实 | §3.1 |
 | **P3** | 按 66.2% 重算 A 组经济性 | 决定后续优先级 | 无 | 原分析基于 37.9% | §3.11 |
@@ -83,11 +89,13 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 
 ### 0.3 三处对原笔记的修正
 
-| # | 原笔记说法 | 核实结果 | 详见 |
+| # | 原说法 | 实测核实结果 | 详见 |
 |---|---|---|---|
-| 1 | 「394 个 CONT 是转置，只跑到 memcpy 30%」，据此把 4-D transpose 列为首要目标 | **depth-mix 的输出 permuted copy 已融进 kernel**（`rows_first` 参数），那条路径不产生独立 CONT | §3.1 / §3.2 |
-| 2 | 「无损采样需要移植」 | **已内置**，`probabilistic = false` 默认关着 | §2.1 |
-| 3 | 「ngram 更差（117.8）」 | 仓库有**五种** ngram，`ngram-mod` 的 `n_min=48` 明显为代码场景设计，可能不是同一个 | §2.2 |
+| 1 | 「394 个 CONT 是转置，只跑到 memcpy 30%」，据此把 4-D transpose 列为首要目标 | **部分成立**：尾图那 394 次确实是转置；但主 prefill 图里还有 **1,033 次 CONT = 142.5 ms（18.2 %）**，是相对偏置的 `kq_b` 转置（`f32[2560,128,24]`，456 GB/s），与 depth-mix 无关。depth-mix 那条路径确实已融合（`rows_first`） | §3.1 / §3.2 |
+| 2 | 「无损采样需要移植」 | **已内置**，`probabilistic = false` 默认关着 —— 但**开了是负收益**，见下一行 | §2.1 |
+| 3 | 「`--spec-draft-sampling probabilistic` 是 P0」 | **实测 −48.5 %**：接受率 36.3→51.3 %，decode 82.2→41.3 tok/s。`speculative.cpp:1605` 的 `all_outputs` 强制全位置出 logits，代价远超接受率收益 | §2.1.4 |
+| 4 | 「ngram 更差（117.8）」，`n_min=48` | **`n_min=48` 确实是坑（−0.4 %），但 `n_min=0` 是 +7.9 %**：接受率 28.7→42.9 %，中文 +15 % | §2.2.6 |
+| 5 | §0.0 说当前默认是 DSpark / `-ub 2048` / 136.39 tok/s | 已过期：默认是 **DFlash2 / `-ub 1536`**，计数 prompt 155–168 tok/s | 本表上方 |
 
 ---
 
@@ -461,6 +469,22 @@ if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
 
 **验收标准**：`--temp 1.0` 下接受率能否从 66.2%（当前 DSpark 配置）提升。如果提到 75%+，按算术 136 → 155+；如果能到 78.9%（DFlash2 在计数 prompt 上的水平，见 §5.1），直接到 160+。
 
+#### 2.1.4 实测结论：接受率涨了，速度腰斩（2026-11-30）
+
+同一台机器、同一个二进制、同一组三个 prompt（code / prose / zh，各 256 token），只加 `--spec-draft-sampling probabilistic`：
+
+| 配置 | code | prose | zh | 接受率 | 合计 |
+|---|---:|---:|---:|---:|---:|
+| 基线 DFlash2 | 82.2 | 67.4 | 63.8 | 36.3 % | 213.4 |
+| `probabilistic` | **41.3** | **33.7** | **34.8** | **51.3 %** | **109.8（−48.5 %）** |
+
+接受率确实从 36.3 % 提到 51.3 %，但 decode 掉了一半。**这是 `all_outputs` 的代价，不是实现问题**：probabilistic
+让 `speculative.cpp:1605` 的 `all_outputs` 恒为真，于是每个 block 位置都要算并输出 logits，验证行的成本涨了
+远不止接受率补回来的部分。
+
+**结论：这一项关掉。** 若将来要重启，前提是先把 `all_outputs` 从 probabilistic 上解耦（只对实际要验证的位置出
+logits），那是改代码的活，不是加参数。
+
 ### 2.2 n-gram 投机：五种实现 + 一个重要的数据陷阱
 
 #### 2.2.1 五种类型
@@ -594,6 +618,31 @@ void draft(...) override { *dp.result = common_ngram_simple_draft(config, *dp.pr
 **验收标准**：Strata 上 `ngram-mod` 真实文本 80.7 vs 基线 81.2（无效），但那是 0.84 行成本。**你在 llama.cpp 上 0.2 行成本，打平线只要 20% 接受率** —— 如果 `ngram-mod` 在代码场景能到 30%+，就是净赚。
 
 **对照**：Intel 有 `INKLING2_VLLM_NGRAM=1` 配 `prompt_lookup_min/max: 12`，那是 12-gram。你的 `ngram-mod` 是 24-match / 64-max，粒度不同。
+
+#### 2.2.6 实测结论：`n_min` 的默认值是个坑，改 0 后 +7.9 %（2026-11-30）
+
+同一台机器、同一个二进制、同一组三个 prompt（code / prose / zh，各 256 token）：
+
+| 配置 | code | prose | zh | 接受率 | 合计 |
+|---|---:|---:|---:|---:|---:|
+| 基线 DFlash2 | 82.2 | 67.4 | 63.8 | 36.3 % | 213.4 |
+| `ngram-mod`，`n_min=48`（默认） | 73.8 | 67.3 | 71.4 | 28.7 % | 212.5（−0.4 %） |
+| **`ngram-mod`，`n_min=0`** | **85.4** | **71.5** | **73.4** | **42.9 %** | **230.3（+7.9 %）** |
+
+**默认的 `n_min=48` 是错的**：它要求先有 48 个 token 的匹配上下文才起草，短对话里几乎不触发，接受率反而比
+DFlash2 低。改成 0 之后接受率 28.7 → 42.9 %，三种 prompt 全面胜出，**中文提升最大（63.8 → 73.4，+15 %）**。
+
+命令：
+
+```bat
+--spec-type ngram-mod --spec-ngram-mod-n-min 0 --spec-ngram-mod-n-max 8
+```
+
+优点：**不需要 drafter 模型，不占显存**。缺点：`n_max=8` 时 mean draft length 只有 2.57，比 DFlash2 的 4.85 短，
+所以在**强可预测**的长文本（重复结构、代码）上 DFlash2 可能仍更强 —— 这一项要按场景选，不是无条件替换。
+
+**待做**：在真实的计数/散文/代码长 prompt 上复核（上面三个 prompt 只有 256 token，接受率绝对值偏低，相对排序
+可信）。以及扫 `n_max`（4 / 8 / 16）与 `--spec-ngram-mod-n-match`。
 
 ### 2.2b Engram —— 不是推理优化，别混
 
@@ -758,6 +807,14 @@ GGML_CUDA_INK2_TRACE=1 ... -p 0 -n 64  # 看 CONT 计数
 
 ### 3.2 P9：4-D transpose（代码已核实，但收益需重估）
 
+> **2026-11-30 实测修正**：本节原先认为「depth-mix 那条路径已融合，不产生独立 CONT」，据此把 4-D transpose 的
+> 优先级下调。**这只对尾图成立。** 主 prefill 图里 CONT 是第二大项：**1,033 次 = 142.5 ms，占该图 785 ms 的
+> 18.2 %**，紧跟在 181.4 ms 的 `FLASH_ATTN_EXT f16 kv 2560`（480 次）之后。具体张量是相对偏置的 `kq_b-0`
+> （`f32[2560,128,24]`，31.5 MB），每次 137.9 µs = **456 GB/s**，而纯 memcpy 同样字节只需 79 µs（57 %）。
+> 一个图里累计搬运 **65 GB**。它的来源是 `inkling2.cpp:951/964` 的
+> `ggml_cont(ggml_permute(ggml_get_rows(table, rel_pos), 2, 0, 1, 3))`，**每个 attention 调用重建一次**。
+> 所以这一项应该从 P9 上调：不是「收益待估」，而是 prefill 侧已知最大的单点浪费。
+
 #### 3.2.1 代码事实
 
 `ggml/src/ggml-cuda/cpy.cu:461-464`：
@@ -810,7 +867,11 @@ for (int i = 0; i < CUDA_CPY_BLOCK_NM; ++i) {
 | 917 | `ggml_cont(ggml_permute(table,1,0,2,3))` | 4-D | ✅ |
 | 951/964 | `ggml_cont(ggml_permute(kq_b,2,0,1,3))` | 4-D | ✅ |
 
-**line 306 是最可能的那个**：`states` 是 3-D `(n_embd, n_blocks+1, n_rows)`，`transpose` 后 `nb00` 变成大值、`nb01 = sizeof(F32)`。
+**实测答案（2026-11-30）**：主 prefill 图里那 1,033 次 CONT 是 **line 951/964 的 `kq_b`**，不是 line 306。用
+`GGML_CUDA_INK2_TRACE=3 GGML_CUDA_INK2_TRACE_NODES=23139,23139 GGML_CUDA_INK2_SEQ=0,120` 打印出来的节点名是
+`kq_b-0 <- (permuted):f32[2560,128,24]`，每层每次 attention 调用一次。line 306 那条也在跑，但不是大头。
+
+**line 306 仍然值得看**：`states` 是 3-D `(n_embd, n_blocks+1, n_rows)`，`transpose` 后 `nb00` 变成大值、`nb01 = sizeof(F32)`。
 
 按 `can_be_transposed` 逐条检查：
 

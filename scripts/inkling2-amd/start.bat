@@ -23,6 +23,17 @@ rem         start.bat 65536 8081       another context and port
 rem         set INK_MODEL, INK_DRAFT, INK_MMPROJ before start.bat to use other files
 rem         set INK_NO_VISION=1        start without the vision encoder (frees about 0.33 GB)
 rem         set INK_UB=1024             another target ubatch (1536 is the default; 1024 reads prompts faster)
+rem         set INK_SPEC=ngram           no drafter at all: n-gram drafting, measured +7.9 % on a mixed set (see below)
+rem
+rem Speculation, measured on 2026-11-30 on three short prompts (code / prose / Chinese, 256 tokens each), one knob at a
+rem time, same binary:
+rem   DFlash2, the default here            82.2 / 67.4 / 63.8 tok/s, 36.3 % accepted, mean draft 4.85
+rem   ngram-mod with its default n_min=48  73.8 / 67.3 / 71.4,      28.7 %, total 212.5 (-0.4 %)
+rem   ngram-mod with n_min=0               85.4 / 71.5 / 73.4,      42.9 %, total 230.3 (+7.9 %)
+rem   --spec-draft-sampling probabilistic  41.3 / 33.7 / 34.8,      51.3 %, total -48.5 %: do not use it, it forces
+rem     every block position to emit logits (speculative.cpp:1605), which costs more than the acceptance wins
+rem So the n_min default of 48 is a trap and 0 is worth having, but ngram drafts shorter (mean 2.57) and gives up the
+rem model: it wins on mixed prose and Chinese, DFlash2 stays better on long predictable text. INK_SPEC=ngram switches.
 setlocal
 
 set "CTX=%~1"
@@ -106,7 +117,10 @@ if errorlevel 1 (
 rem The first stream holds the tokens and the sampling lines, the second the log of llama.cpp itself (that is where
 rem the device and the draft statistics go). The window is minimised; stop.bat closes it.
 echo starting llama-server -- context %CTX%, port %PORT%, KV %KVT%
-start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" -md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU% %MMARG% --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
+rem INK_SPEC=ngram drops the drafter for n-gram drafting (see the header); anything else keeps DFlash2.
+set SPEC=-md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU%
+if /i "%INK_SPEC%"=="ngram" set "SPEC=--spec-type ngram-mod --spec-ngram-mod-n-min 0 --spec-ngram-mod-n-max 8"
+start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" %SPEC% %MMARG% --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
 
 rem The weights are 16.4 GiB and the drafter 384 MiB: a cold start needs about 30-60 s, so wait up to 240 s.
 set /a TRIES=0

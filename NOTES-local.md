@@ -843,6 +843,33 @@ iterations, 16 accumulators): 145 TOPS against 143 TFLOPS for FP16. An earlier r
 counting each call as k = 8 instead of k = 16, and it made the dense group look like 200 % of peak, which is what
 eventually caught the error.
 
+## Speculation: one win, one loss, measured on three prompts (2026-11-30, seventh experiment)
+
+Three short prompts (code, prose, Chinese, 256 tokens each), the same binary, one knob at a time, decode tok/s and the
+draft acceptance rate:
+
+| configuration | code | prose | zh | accepted | total |
+|---|---:|---:|---:|---:|---:|
+| DFlash2, the default | 82.2 | 67.4 | 63.8 | 36.3 % | 213.4 |
+| `--spec-draft-sampling probabilistic` | 41.3 | 33.7 | 34.8 | 51.3 % | **-48.5 %** |
+| `ngram-mod`, `n_min = 48` (its default) | 73.8 | 67.3 | 71.4 | 28.7 % | -0.4 % |
+| `ngram-mod`, `n_min = 0` | **85.4** | **71.5** | **73.4** | **42.9 %** | **+7.9 %** |
+
+**Lossless sampling is a loss here.** The acceptance rate does rise, 36.3 to 51.3 %, but decode halves: the cause is in
+the code that was cited as its advantage, `speculative.cpp:1605`, where `all_outputs` is forced true by
+`params.probabilistic`, so every block position has to compute and emit logits and the verify row costs far more than
+the acceptance buys back. It would need `all_outputs` decoupled from probabilistic before it can be reconsidered.
+
+**The n-gram default is a trap and `n_min = 0` is a real win.** `n_min = 48` waits for 48 tokens of matching context
+before drafting, which almost never happens in a short exchange, so it drafts less than DFlash2 and ends at -0.4 %.
+With `n_min = 0` the acceptance rate goes 28.7 to 42.9 % and every one of the three prompts improves, Chinese the most
+(63.8 to 73.4, +15 %). It needs no drafter model and no VRAM. The catch is the draft length: mean 2.57 against 4.85 for
+DFlash2, so on long predictable text (repeated structure, code) the model-based drafter should still win; the choice is
+per workload, which is why `start.bat` keeps DFlash2 as the default and offers `INK_SPEC=ngram`.
+
+Both branches of `start.bat` were smoke-tested: the DFlash2 line serves (health 200) and the ngram line serves without
+loading a drafter at all.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
