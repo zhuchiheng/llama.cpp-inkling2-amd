@@ -1,25 +1,280 @@
-# Inkling 2 Mini 单请求 decode 加速：调研汇总
+# Inkling 2 Mini 单请求 decode 加速：完整调研
 
-> 目标：**单请求 decode 最快**（本机 RX 7900 XTX 24GB / eGPU / HIP SDK 6.4 / Windows）。
-> 当前基线：**136.39 tok/s**（DSpark n=5，接受率 66.2%），无投机 89.4，prefill 3266 tok/s。
+> **目标**：单请求 decode 最快。
+> **本机基线**：RX 7900 XTX 24GB（gfx1100，eGPU over OCuLink）/ Ryzen 7 8845H / 32GB DDR5 / Windows 11 / HIP SDK 6.4。
+> **当前成绩**：**136.39 tok/s**（DSpark n=5，接受率 66.2%），无投机 89.4，prefill 3266 tok/s。
 >
-> 本文合并了四轮调研：本机现状盘点、外部仓库扫描、代码审计、三份社区方案对比。
-> 按「该做什么」组织，每条都标了代码位置或实测来源。
+> 本文合并自四轮调研：本机现状盘点、外部仓库扫描、代码审计、三份社区方案对比。
+> 按主题组织，同类内容归并；所有数据、代码位置、实测记录均保留。
+>
+> 整理日期：2026-12-01。代码位置基于 `inkling2-amd` 分支当时快照。
 
 ---
 
-## 0. 一句话结论
+## 目录
 
-**你仓库里已经内置了无损投机采样，只是默认关闭**（`common.h:354` 的 `probabilistic = false`）。
-上一轮调研曾把「移植无损采样」列为 P0，实际它只是加一个参数。
-
-真正剩下的空间：基础 kernel（比 nib 慢 58%）、深上下文注意力（比 nib 慢 184%）。
+- [0. 结论摘要](#0-结论摘要)
+- [1. 本机现状：钱花在哪](#1-本机现状钱花在哪)
+- [2. 立刻能试的（不改代码）](#2-立刻能试的不改代码)
+- [3. 需要改代码的](#3-需要改代码的)
+- [4. 基础 kernel 的隐藏空间](#4-基础-kernel-的隐藏空间)
+- [5. 接受率：跨方案的核心变量](#5-接受率跨方案的核心变量)
+- [6. 量化质量](#6-量化质量)
+- [7. 已封方向（不要重试）](#7-已封方向不要重试)
+- [8. 外部方案全景](#8-外部方案全景)
+- [9. 三份社区方案深度对比](#9-三份社区方案深度对比)
+- [10. 行动清单](#10-行动清单)
+- [11. 参考](#11-参考)
 
 ---
 
-## 1. 立刻能做的（不改代码）
+## 0. 结论摘要
 
-### 1.1 `--spec-draft-sampling probabilistic` ⭐ 最高优先级
+### 0.1 最重要的一条
+
+**你的仓库已经内置了无损投机采样，只是默认关闭。**
+
+`common/common.h:354`：
+
+```cpp
+bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+```
+
+参数名 `--spec-draft-sampling probabilistic`。代码显示这是**完整实现，不是实验代码**（详见 §2.1）。
+
+早期调研曾把「移植无损采样」列为 P0，实际它只是加一个参数。
+
+### 0.2 总排序
+
+| 优先级 | 项目 | 预期收益 | 风险 | 依据强度 | 章节 |
+|---|---|---|---|---|---|
+| **P0** | `--spec-draft-sampling probabilistic` | 接受率 66.2% → ? | 无 | 代码已核实，完整实现 | §2.1 |
+| **P1** | 五种 ngram 逐个测 | 未知 | 无 | 你只试过一种 | §2.2 |
+| **P2** | 修 `mix_rows` 非融合路径 | 验证批 −1~2 ms/token | 低 | 代码已核实 | §3.1 |
+| **P3** | 按 66.2% 重算 A 组经济性 | 决定后续优先级 | 无 | 原分析基于 37.9% | §5.4 |
+| **P4** | `2304×384` 小 n Q8_0 合并 | decode 数 ms | 中 | 笔记实测 50% roofline | §3.7 |
+| **P5** | `wo_ud` 量化 | 需先核实 | 低 | 别人测出、你没测 | §3.3 |
+| **P6** | 深上下文 6 ms/token 归因 | 未知，可能 0 | 无 | 笔记明确列为未解 | §3.8 |
+| **P7** | shortlist head | 接受率 + draft 提速 | 中 | nib 实测 | §3.4 |
+| **P8** | NVFP4 分层量化 | 质量 ×3 | 低 | 纯数据 | §6 |
+| **P9** | 4-D transpose | prefill −13.7% 图 | 低 | 代码已核实但收益待估 | §3.2 |
+| **P10** | Quest 稀疏注意力 | 长上下文 +184% | 高 | nib 实测 | §3.6 |
+| **P11** | GaaD（grammar 作 draft） | 未知 | 中 | 真正空白点 | §3.5 |
+
+### 0.3 三处对原笔记的修正
+
+| # | 原笔记说法 | 核实结果 | 详见 |
+|---|---|---|---|
+| 1 | 「394 个 CONT 是转置，只跑到 memcpy 30%」，据此把 4-D transpose 列为首要目标 | **depth-mix 的输出 permuted copy 已融进 kernel**（`rows_first` 参数），那条路径不产生独立 CONT | §3.1 / §3.2 |
+| 2 | 「无损采样需要移植」 | **已内置**，`probabilistic = false` 默认关着 | §2.1 |
+| 3 | 「ngram 更差（117.8）」 | 仓库有**五种** ngram，`ngram-mod` 的 `n_min=48` 明显为代码场景设计，可能不是同一个 | §2.2 |
+
+---
+
+## 1. 本机现状：钱花在哪
+
+### 1.1 decode 成本模型（深度扫描）
+
+`NOTES-local.md` §J1 的深度扫描（llama.cpp Makdok/HIP，6 个深度点，`--temp 0`，无投机）：
+
+| 深度 | 268 | 1,528 | 4,019 | 7,744 | 9,307 | 21,211 |
+|---|---|---|---|---|---|---|
+| ms/token | 11.47 | 12.18 | 12.34 | 12.51 | 12.62 | 13.17 |
+
+拟合 **`ms/token = 11.45 + 8.1e-5 × 深度`**；对照 Strata 是 `11.7 + 2.58e-4 × 深度`。
+
+| | 固定成本（深度 0） | 每 key 注意力 | 65k 处 |
+|---|---|---|---|
+| llama.cpp | **11.45 ms** | **8.1e-5 ms** | 16.7 ms → 60 tps |
+| Strata | 11.7 ms | **2.58e-4 ms（3.2×）** | 28.5 ms → 35 tps |
+
+**两个关键结论**：
+
+1. **固定成本两家几乎一样（11.45 vs 11.7）** —— 「llama.cpp 靠 launch 融合领先」的猜测被否定
+2. **长上下文的差距 100% 是注意力斜率（3.2×）**，不是别的东西
+
+### 1.2 那 11.45 ms 里 MoE 只占 25%
+
+按 Strata 的可信剖面折算（`NOTES-local.md` §J2）：
+
+| 组成 | 时间 | 占比 |
+|---|---|---|
+| **MoE 专家流**（1.72 GB） | **2.9 ms** | 25% |
+| 注意力（深度 512） | 1.8 ms | 16% |
+| 220 次小 `gemv_q` | 1.7 ms | 15% |
+| `ink_mix` | 1.6 ms | 14% |
+| `ink_ctrl_out` + `ink_route` | 1.4 ms | 12% |
+| `rms_norm` + `ink_conv` | 0.8 ms | 7% |
+
+**读专家权重只花 25%，75% 在别处。** 理论天花板（非 MoE 趋零）= 1.72 GB / 460 GB/s = 3.7 ms ≈ 270 tps，两家共同。
+
+### 1.3 decode 逐 op 剖析（12,464 节点 = 一个 token）
+
+`NOTES-local.md`（2026-11-29，`-p 0 -n 64`，纯 decode 图，10,589 us）：
+
+| op | per token | each | share |
+|---|---:|---:|---:|
+| FUSED MUL_MAT_ID x4 nvfp4（MoE 专家） | 2,596 us | 29.5 us | **24.5 %** |
+| FUSED MUL_MAT x5 q8_0 | 1,336 | 27.8 | **12.6 %** |
+| MUL_MAT q8_0 | 1,154 | 23.5 | **10.9 %** |
+| FUSED CONCAT x33 / x11 / x8 / x6 / x7 ... | ~2,100 | 8-27 | **~19 %** |
+| FLASH_ATTN_EXT f16 kv 256（滑窗） | 478 | 10.0 | 4.5 % |
+| FUSED RMS_NORM x2 | 463 | 3.0 | 4.4 % |
+| MUL_MAT_ID q8_0 | 354 | 44.3 | 3.3 % |
+| FUSED PAD x9 | 283 | 5.9 | 2.7 % |
+| MUL_MAT bf16 | 238 | 3.7 | 2.2 % |
+
+两个突出点：
+
+- **布局拷贝占一个 token 的六分之一**。约 300 个 CONCAT launch（融合成 5~33 一组）为 loop message 搬运 hidden state；decode 时它们不随 batch 缩小，所以从 prefill 的 ~6.5% 涨到 decode 的 ~19%。
+- **q8_0 产品合计 23.5%**（48 个 fused x5 组 + 49 个单独），比专家还多。attention 投影在里面。
+
+注意：普通 decode 在 64 token 上下文时**不跑 far banded attention**（滑窗调用 kv 256 占主导），因为全局层还在走 dense 路径。
+
+### 1.4 关键认知：带宽和算力都不是瓶颈
+
+`NOTES-local.md` §"What did not help"：
+
+> 带宽和算力都不是瓶颈：decode 每 token 读 **1.70 GiB**，**153 GB/s**，而实测峰值 **909 GB/s**；用 **0.95 TFLOPS / 123**。
+> 时间在 **MoE gather** —— 每层 128 个专家里取 8 个，每个从 VRAM 不同位置读，带宽再多也修不了。
+
+**这条解释了为什么「读更少」（q4_0 V、更小 KV）不帮忙。** 见 §7 的实测。
+
+### 1.5 融合掩码的逐位定价
+
+`NOTES-local.md`（`GGML_CUDA_INK2_FUSE_MASK` 是 bitmask，一位一个融合，`atoi` 解析——十进制！`0x7ffffffe` 会变 0）：
+
+`-ub 512`，单进程，每次跑前后检查空闲显存。全开 89.5-91.1 tok/s，关一位的代价：
+
+| bit | tg128 | delta | the pattern |
+|---|---:|---:|---|
+| 1 | 71.91 | **-20 %** | SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL：normalize-and-clip 链 |
+| 2 | 72.43 | **-20 %** | CONCAT x n, RMS_NORM, TRANSPOSE, CONT, REPEAT, MUL_MAT, SOFT_MAX, MUL_MAT：depth mix |
+| 4 | 74.76 | -17 % | 另一个 mix/attention 变体 |
+| 8 | 79.74 | -12 % | SSM_CONV, RESHAPE, ADD, SCALE：short-conv 尾巴 |
+| 64 | 82.76 | -8.4 % | sconv 输入：CONCAT(past, cur) 加 state copy |
+| 128 | 81.32 | -9.2 % | sconv with SET_ROWS state write |
+| 16 | 84.37 | -6.6 % | SITU/GLU 链 |
+| 32 | 84.25 | -6.7 % | router weight norm |
+| 512 | 86.05 | -4.7 % | （带范围约束的 pattern） |
+| 1024 | 86.52 | -4.2 % | 整个 short convolution |
+| 256 | 90.20 | 0 | multi-window sconv SET_ROWS 变体：这里从不命中 |
+| 2048 | 90.12 | 0 | G-product 步：从不命中 |
+| 4096 | 89.82 | 0 | 从不命中 |
+| 8192 | 90.14 | 0 | 未使用的位 |
+
+**这杀死了 CONCAT 计划。** `mix()` 的拼接（看起来像三分之一的布局拷贝）在 bit 2 里，是第二有价值的融合：那些拷贝是一次 launch 加一个 depth attention，去掉拷贝保留 attention 什么也买不到。short-conv staging（bit 64）和它的 state write（bit 128）同理。
+
+**decode 时昂贵的是 launch 数量**，这个分支已经合并了它知道的链；剩下的杠杆是继续合并。
+
+### 1.6 融合控制链：它已经融合了
+
+`NOTES-local.md`（2026-11-29）：
+
+decode 剖析显示约 300 个 CONCAT launch 和约 19% 的 token 在布局组，所以 `control()` 链看起来是下一个融合目标：`CONCAT(cur, message, dim 1)` + `RMS_NORM` + `loop_down`，每层应用 4 个模块，每 token 288 条链。
+
+写了一个融合 `concat+rms` kernel（`ink2_concat_rms_f32`，一 warp 一行半，strided 让每次 load 都是 coalesced warp transaction），挂在 `GGML_CUDA_INK2_FUSE_MASK` 的 bit 32768 后面。
+
+**它让 decode 慢了 25%**：90.31 → 68.68 tok/s（`-ub 512`），一个 decode 图的 launch 数从 1,213 涨到 2,125。
+
+原因是这条链**已经融合了**，在 `ggml_cuda_ink2_match_gate`（`ggml-cuda.cu:4909`，mask **bit 4**）：CONCAT、RMS_NORM、RESHAPE、MUL_MAT、MUL_MAT、TANH、SCALE、MUL、MUL、MUL_MAT、TANH、MUL、ADD，十二个节点一次 launch。把前两个节点拿出来会把 12 节点融合打碎成 2 节点加其余，而 mask 扫描已经定价这个融合禁用时是 **-17%**。
+
+改动已回滚；图回到 1,213 launches 和 88.2 ± 0.5 tok/s。
+
+> **给下一次的教训：先读匹配器，不要先读 profile。** 这个 session 两个错误前提（CONCAT「拷贝」和这个）都来自 op 直方图，它显示的是 *launches*，而每个 launch 已经覆盖一个融合组。存在的 pattern 才是融合的权威：`match_gate`（12 节点，bit 4）、`match_mix`（bit 2，depth attention）、四个 sconv 匹配器（bit 8/64/128/1024）、`match_post`（bit 1）等。
+
+### 1.7 深上下文 prefill 剖析
+
+145,000 token prompt，`-ub 1536`，q8_0 K + q4_0 V，一个 12,546 节点的图（532.6 ms）：
+
+| op | per graph | each | share | 对照（64 token 上下文） |
+|---|---:|---:|---:|---:|
+| FLASH_ATTN_EXT_BANDED | 305.8 ms | **5,461 us** | **57.4 %** | 15.6 %（942 us） |
+| MoE experts（x17 nvfp4） | 80.2 ms | 1,823 us | 15.1 % | 28.3 % |
+| MUL_MAT q8_0 | 42.7 ms | 148 us | 8.0 % | 15.5 % |
+| MUL_MAT f32 | 29.4 ms | 92 us | 5.5 % | 10.4 % |
+| FUSED RMS_NORM x2 | 9.6 ms | 62 us | 1.8 % | 3.0 % |
+
+prefill 读 145,265 token 在 1,632-1,815 tok/s。**深度处 banded attention 而非专家是长 prompt 的耗时所在**：一次调用从 64 token 上下文的 942 us 涨到 5,461 us。
+
+参照：nib 在这张卡上读 261,526 token prompt 是 3,389 tok/s，所以这个分支慢约 2 倍，正好在 profile 指出的地方。
+
+### 1.8 prompt 时间到底花在哪（逐图测量）
+
+`NOTES-local.md`（2026-11-30 第六次实验）。此前每次长 prompt 剖析都有两个错误，现在都修了。
+
+**trace key 隐藏了 product 的形状**：`ggml-cuda.cu:7050` 只按 weight type 键控 `MUL_MAT`，所以一个图里 288 个 dense Q8_0 投影落进一个桶，320 个 F32 落进另一个。key 现在带 `k` 和 `n`。
+
+**一个 prompt 不止一个图，第二个从来没看过**。`-ub 1536` 下 32,768 token prompt 跑一个 12,546 节点的图（409.7 ms，1536-token 批次），然后一个 15,779 节点的图（332.3 ms，尾巴）。此前每次深度剖析都只引用第一个。**尾巴是 prompt 的 45%**，而且它和第一个完全不像：
+
+| op | ms | share of the tail |
+|---|---:|---:|
+| FLASH_ATTN_EXT_BANDED q8_0, kv 32,768（16 calls） | 78.9 | 23.7 % |
+| FLASH_ATTN_EXT f16, kv 2,560（160） | 59.2 | 17.8 % |
+| MoE NVFP4（44） | 46.3 | 13.9 % |
+| **CONT（394）** | **45.6** | **13.7 %** |
+| MUL_MAT f32（320） | 28.4 | 8.5 % |
+| MUL_MAT q8_0（289） | 24.5 | 7.4 % |
+
+**394 个 CONT 是转置，只跑到 memcpy 速度的 30%。** 一个是 `ggml_cont(ggml_permute(...))` 搬 2,304 x 1,536 F32 张量（`src/models/inkling2.cpp:306`，loop controller 的相对偏置路径）：14.2 MB 进 14.2 MB 出用 116.4 us，即 **243 GB/s**，而同样的字节 plain device-to-device copy 只要 35.4 us。这条路径走标量转置 kernel（`cpy.cu:523`，32x32 tile，每趟 `CUDA_CPY_BLOCK_ROWS = 8` 行），因为 `can_be_transposed` 只接受 `ne[3] == 1` 而这个张量是 4-D，所以掉进 `oob_check` 变体。
+
+45.6 ms / 332.3 ms 的一个图就为了一个 permutation，是迄今找到的最便宜目标——**但见 §3.2 的重估**。
+
+**Dense Q8_0 不值得追了。** 按形状，在尾巴图里：`2304x3072`（96 calls）跑到 int8 峰值的 133%，`2304x1024`（96）83%，`3072x2304`（48）133%，`2304x384`（48）**50%**；整组 23.8 ms / 332.3 ms（7%）。超过 100% 不是 bug：GGUF 的 per-tensor FLOP 数多算了，因为每次调用只跑一个 ubatch，M = 1536 时这组落在峰值的 41-45%。
+
+**gfx1100 的 int8 峰值是 145 TOPS，和 FP16 一样。** 用 `scripts/inkling2-amd/wmma_peak_i8.cpp`（16x16x16 i8，`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`，100,000 次依赖迭代，16 个累加器）测得：145 TOPS 对 143 TFLOPS FP16。早先读到 72 TOPS 是因为那个 benchmark 把每次调用算成 k=8 而不是 k=16。
+
+### 1.9 专家 kernel 的编译产物（第一次测出）
+
+`NOTES-local.md`（2026-11-30 第五次实验）。此前所有关于 `ink2_moe_f16` tile 形状的问题都是猜的，因为 ROCm 6.4 没有 `llvm-objdump --resource-usage`。现在 `GGML_CUDA_INK2_KSTATS=1` 通过 `hipFuncGetAttributes` 打印寄存器、静态共享内存和 spill 字节，在第一个专家 product 时打印一次；不设变量时惰性（已验证：默认运行零输出）。
+
+| instance | regs | LDS | spill | threads |
+|---|---:|---:|---:|---:|
+| NVFP4, situ, one buffer, 96 | 150 | 32,256 B | 0 | 256 |
+| NVFP4, no situ, one buffer, 96 | 151 | 32,256 B | 0 | 256 |
+| NVFP4, situ, one buffer, 64 | 117 | 27,648 B | 0 | 256 |
+| NVFP4, situ, two buffers, 64 | 122 | 55,296 B | 0 | 256 |
+| Q8_0, situ, one buffer, 96 | 150 | 32,256 B | 0 | 256 |
+| Q5_K, situ, one buffer, 96 | 164 | 32,256 B | 0 | 256 |
+
+三点：
+
+- **Spill 到处是零**，所以任何 tile 形状工作的前提成立
+- **寄存器 150-165**，而同样想法的参考实现跑 112-140，即有恢复余量
+- 96-token 形状的共享内存正好是 `(TM + TN)*LD*2 = (128 + 96)*144 = 32,256 B`，对每个 CU 64 KB 来说两个 block 能放、三个不能：更小的 tile 要降到 21,845 B 以下，这和参考实现交叉验证的结论一致，现在是来自我们自己的构建
+
+**occupancy API 在 ROCm 上对这个不可用。** 它报每 CU 786,432 B LDS（硬件值的十二倍），并且对一个 150 寄存器 256 线程（在 65,536 寄存器的 CU 里放不下两次）的 block 返回 2 blocks。那一列保留在输出里但标记不可靠，因为在其他后端它是正确的；这里上面的 LDS 算术是权威。
+
+**对交接材料的修正**：分支在 `2e0d58c` 而非 `8d78c8b`；它报告为 +5~+12% 的 in-place dequantization 在受控 A/B 后显示端到端慢 6-15%，已默认关闭；`pp32768` 现在读 2,910 tok/s 而非 2,380，所以和参考实现 3,968 的差距是 +36% 而非 +66%。
+
+### 1.10 深上下文 attention kernel 在 MMA roofline 上，split-K 没有可给的
+
+`NOTES-local.md`（2026-11-30）。上一轮的 5,461 us 是两个不同 op 的平均。`ggml-cuda.cu:7053` 只给 `FLASH_ATTN_EXT` 一个 shape key，所以每个 banded op 落进一个桶。现在 key 按 far/local 和 KV extent 分开。
+
+**split-K 假设已被测试且不成立。** `fattn-banded.cu:1079` 只在 f32 路径上对 K 做 split；far mode 把 op 交给通用 flash attention，所以单行 decode 可能只跑约 24 个 CTA。用 `GGML_CUDA_DISABLE_BANDED_MMA=1`（split 路径）对默认：decode at 145k **58.9** 对 **57.6** tok/s（+2.3%，在运行间波动内），prefill 1,813 对 1,814。所以深度成本不是缺失的 split。
+
+### 1.11 两个 tile 形状负结果
+
+`NOTES-local.md`（2026-11-30 第四次实验）：48 queries per tile 和 occupancy 2 都更慢。
+
+### 1.12 in-place 反量化的自我纠错
+
+`NOTES-local.md`（2026-11-30 第三次实验 → 同日晚些时候的更正）：
+
+- 第一次测：far op 上 **-8.9%**
+- **更正**：受控 A/B 后它没能幸存 —— 端到端慢 6-15%，已默认关闭
+
+这种自我纠错记录比任何优化都值钱。
+
+### 1.13 far op 受字节限制，不受 barrier 限制
+
+`NOTES-local.md`（2026-11-30 第二次实验）。landed：自适应 tile 宽度（`GGML_CUDA_INK2_FA_GQA3`，默认开）。
+
+---
+
+## 2. 立刻能试的（不改代码）
+
+### 2.1 `--spec-draft-sampling probabilistic` ⭐ 最高优先级
 
 **代码证据**（`common/common.h:354`）：
 
@@ -32,21 +287,39 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 | 位置 | 内容 |
 |---|---|
 | `speculative.cpp:374, 2430` | `if (!params.probabilistic)` 独立分支 |
-| `speculative.cpp:383, 2439` | `a reset reseeds the chain, which breaks probabilistic drafting` |
-| `speculative.cpp:1605` | `all_outputs = ... \|\| params.probabilistic` |
-| `speculative.cpp:1624` | `sample_rnn = has_rnn_context && params.probabilistic` |
+| `speculative.cpp:383, 2439` | `a reset reseeds the chain, which breaks probabilistic drafting`（seed 链管理） |
+| `speculative.cpp:1605` | `all_outputs = ... \|\| params.probabilistic`（影响图输出裁剪） |
+| `speculative.cpp:1624` | `sample_rnn = has_rnn_context && params.probabilistic`（**DSpark recurrent head 专门支持**） |
 | `speculative.cpp:1883` | `const bool sample = params.probabilistic && dp.result_q` |
 
-**动作**：在现有最优命令上加一个参数，确认 `p_min` 是 0（默认就是）。
+**动作**：
+
+```bash
+# 在现有最优命令上加这一个参数
+llama-server ... --spec-draft-sampling probabilistic
+```
+
+**配套项**（`speculative.cpp:3658-3660` 的警告信息直接给出了用法）：
+
+```cpp
+if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
+    LOG_WRN("--spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic");
+}
+```
+
+`p_min` 默认是 0.0（`common.h:350`），所以不会触发。但如果你之前调过，要设回 0。
 
 **为什么值得做**：三个独立实现都指向它——
-- **nib**：`lossless rejection sampling at temperature = 0 and temperature > 0`
-- **Intel**：`draft_sample_method: "probabilistic"` + `rejection_sample_method: "block"`
+
+- **nib**（同卡 186.8 tok/s）：`lossless rejection sampling at temperature = 0 and temperature > 0`，配 adaptive confidence-threshold drafting（1–7 draft tokens/round）+ exact target-model verification + rollback
+- **Intel**（B70 165.9）：`draft_sample_method: "probabilistic"` + `rejection_sample_method: "block"`，Speculative Sampling 的无损版本，数学上保证输出分布与目标模型一致
 - **3090 配方**：exact speculative decoding
 
-**代价**：`speculative.cpp:1605` 显示 probabilistic 会强制 `all_outputs`，意味着多算 logits。需要实测净值。
+**代价**：`speculative.cpp:1605` 显示 probabilistic 会强制 `all_outputs`，意味着**多算一些 logits**。这是需要实测权衡的点。
 
-### 1.2 五种 ngram 逐个测（你只试过一种）
+**验收标准**：`--temp 1.0` 下接受率能否从 66.2% 提升。如果提到 75%+，按算术 136 → 155+；如果到 78.9%（DFlash2 现在的水平），直接到 160+。
+
+### 2.2 五种 ngram 逐个测（你只试过一种）
 
 `speculative.cpp:84-88`：
 
@@ -58,13 +331,24 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
 ```
 
-`NOTES-local.md` §J4 记录「dspark 单独最优，混合更差 117.8」，但没说是哪个 ngram。
+**`NOTES-local.md` §J4 的记录**：
 
-**`ngram-mod` 的默认参数很特别**（`common.h`）：`n_match=24, n_max=64, n_min=48` —— 每轮至少投 48 个 token，明显为**代码复制场景**设计，和通用 ngram 不是一个东西。
+> 投机类型 | dspark / ngram / 混合 | **dspark 单独** | 混合更差（117.8）
 
-**动作**：用代码场景（改代码、引用）逐个测，不要用通用文本。
+**问题是：你测的是哪个 ngram？** 五种实现差异很大：
 
-### 1.3 一个从未测过的参数：`p_split`
+- `ngram-simple`：最简单的 n-gram 匹配
+- `ngram-map-k` / `ngram-map-k4v`：带 key 映射
+- `ngram-mod`：**`n_match = 24`，`n_max = 64`，`n_min = 48`**（`common.h`）—— **大块**投机
+- `ngram-cache`：缓存式
+
+**`ngram-mod` 的默认值很特别**：`n_min = 48` 意味着每轮至少投 48 个 token。这是**为代码复制场景**设计的（大量重复内容），和通用 ngram 不是一个东西。
+
+**动作**：逐个测五种，特别是 `ngram-mod`。用你的代码场景（改代码、引用）而不是通用文本。
+
+**对照**：Intel 有 `INKLING2_VLLM_NGRAM=1` 配 `prompt_lookup_min/max: 12`，那是 12-gram。你的 `ngram-mod` 是 24-match / 64-max，粒度不同。
+
+### 2.3 `p_split` —— 从未测过的参数
 
 `common.h:348`：
 
@@ -72,268 +356,1615 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 float p_split = 0.1f; // speculative decoding split probability
 ```
 
-`NOTES-local.md` 里搜不到这个参数。语义不明，需读代码搞清楚。
+**`NOTES-local.md` 里完全搜不到这个参数。** 默认 0.1，控制投机解码的「分裂概率」。
 
-### 1.4 已确认在用的（不用动）
+**待查**：语义是什么？影响什么？可能是 draft 树的形状控制。
+
+### 2.4 `n_min`
+
+`common.h:345`：
+
+```cpp
+int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+```
+
+默认 0（不设下限）。**如果发现某些轮 draft 太少，可以设一个下限。**
+
+### 2.5 已确认在用的（不用动）
 
 | 参数 | 位置 | 状态 |
 |---|---|---|
-| `--backend-sampling` | `common.h:352`，默认 `true` | 已开 |
-| `INKLING2_DSPARK_DEV` | `speculative.cpp:1515`，默认开 | 已开 |
-| `n_min` | `common.h:345`，默认 0 | 不设下限 |
+| `--backend-sampling` | `common.h:352`，默认 `true` | 已开（`NOTES-local.md` §J8 命令里就有） |
+| `INKLING2_DSPARK_DEV` | `speculative.cpp:1515`，默认开 | 已开 —— 把 target 中间特征从 device buffer 注入 drafter，避免 host 往返 |
+| `--temp 1.0` | 模型推荐值 | 见 §5.5 的温度讨论 |
+
+**注意**：`--spec-draft-sampling probabilistic` 可能会改变 `--backend-sampling` 的收益（因为采样从 argmax 变成 rejection）。
+
+### 2.6 `INKLING2_DSPARK_ALL`
+
+`speculative.cpp:1605`：
+
+```cpp
+const bool all_outputs = !has_rnn_context || params.probabilistic || std::getenv("INKLING2_DSPARK_ALL") != nullptr;
+```
+
+强制所有 block 位置都出 output（默认只出 1..n_draft）。**和 probabilistic 有交互** —— 开了 probabilistic 就自动开这个。
 
 ---
 
-## 2. 需要改代码的
+## 3. 需要改代码的
 
-### 2.1 P0：`mix_rows` 融合失效（验证批专属）
+### 3.1 P2：`mix_rows` 的非融合路径（代码已核实）
+
+#### 3.1.1 代码事实
 
 `src/models/inkling2.cpp:528-548`：
 
 ```cpp
+// local: a mix result [n_embd, n_q, n_tokens] laid out as [n_embd, n_tokens, n_q], so that each row j is a contiguous
+// view. A single token or a single query is already in that layout (a reshape); otherwise one permuted copy, which the
+// backend writes directly from the fused mix kernel, replaces one copy kernel per row (~200 per verify batch).
+static const bool mix_row_cont = std::getenv("INKLING2_BATCH_OPT_OFF") != nullptr;
 const auto mix_rows = [&](ggml_tensor * mixed) {
-    if (mix_row_cont) return mixed;                              // 旧路径：每行一个 copy
+    if (mix_row_cont) {
+        return mixed;                                    // ← 旧路径：每行一个 copy
+    }
     if (n_tokens == 1 || mixed->ne[1] == 1) {
         return ggml_reshape_3d(ctx0, mixed, n_embd, n_tokens, mixed->ne[1]);
     }
-    return ggml_cont(ctx0, ggml_permute(ctx0, mixed, 0, 2, 1, 3));   // permuted copy
+    return ggml_cont(ctx0, ggml_permute(ctx0, mixed, 0, 2, 1, 3));   // ← permuted copy
 };
 ```
 
-`ggml-cuda.cu:4832-4839` 的 `match_mix` **已把这一步纳入融合**（`rows_first = true`），
-`ggml-cuda.cu:6953` 传给 `ggml_cuda_op_ink2_depth_mix(..., m.rows_first)`，
-`inkling2-fused.cu:330-331` 用 `st`/`sq` 直接按目标布局写。
-
-**但融合有两个失效条件**（`inkling2-fused.cu:305-307`）：
+`ggml/src/ggml-cuda/ggml-cuda.cu:4796-4898` 的 `ggml_cuda_ink2_match_mix` 里，**已经把这一步纳入融合匹配**：
 
 ```cpp
-return n_states >= 2 && n_states <= 6 && n_q >= 1 && n_q <= 3;
+// optional permuted copy of the result (rows of a multi-token mix made contiguous)
+bool rows_first = false;
+if (i + n + 2 <= cgraph->n_nodes && cgraph->nodes[i + n]->op == GGML_OP_PERMUTE && ...
+        ggml_get_op_params_i32(cgraph->nodes[i + n], 0) == 0 &&
+        ggml_get_op_params_i32(cgraph->nodes[i + n], 1) == 2 &&
+        ggml_get_op_params_i32(cgraph->nodes[i + n], 2) == 1 &&
+        ggml_get_op_params_i32(cgraph->nodes[i + n], 3) == 3) {
+    ops[n++] = GGML_OP_PERMUTE;
+    ops[n++] = GGML_OP_CONT;
+    rows_first = true;
+}
 ```
 
-`n_q > 3` 或 `n_states > 6` 就退回独立 PERMUTE + CONT。
+`ggml-cuda.cu:6953` 把它传给 kernel：
 
-**验证批（k=5/7 行）正是 `n_tokens > 1` 的场景。** 代码注释自己写了「~200 per verify batch」。
+```cpp
+ggml_cuda_op_ink2_depth_mix(*cuda_ctx, m.states, m.n_states, m.query,
+                            cgraph->nodes[out], m.eps, m.scale, m.rows_first);
+```
 
-**核实方法**：在 `match_mix` 里打印 `n_q` / `n_states` 实际值；或用 tracer 对比 `n_tokens=1` 与 `n_tokens=6` 的 CONT 计数。
+`inkling2-fused.cu:310-331` 里 kernel 用 `st`/`sq` 两个 stride 直接按目标布局写：
 
-**修正原诊断**：`NOTES-local.md` 说「394 个 CONT 是转置，只跑到 memcpy 30%」，据此把 4-D transpose 列为首要目标。但 depth-mix 那部分**已经融合**，不产生独立 CONT。真正要看的是这里。
+```cpp
+const int64_t st = rows_first ? a.n_embd : (int64_t) n_q*a.n_embd;
+const int64_t sq = rows_first ? n_tokens*a.n_embd : a.n_embd;
+```
 
-### 2.2 P1：`wo_ud` 量化（需先核实）
+#### 3.1.2 这意味着什么
+
+**当 `n_tokens > 1 && mixed->ne[1] > 1` 时，permuted copy 是融合的，不产生独立 CONT。**
+
+但有两个例外路径会掉出去：
+
+1. **`ggml_cuda_ink2_depth_mix_supported(n_states, n_q)` 只接受 `n_states ∈ [2,6]` 且 `n_q ∈ [1,3]`**（`inkling2-fused.cu:305-307`）。超出范围就匹配失败，退回独立 PERMUTE + CONT。
+2. **`match_mix` 要求连续一串 CONCAT**（`c->src[1] == cgraph->nodes[i+n-1]`）。只要中间有一个不是 CONCAT，整串匹配失败。
+
+**验证批（k=5/7 行）正是 `n_tokens > 1` 的场景。** 所以：
+
+- 如果 `n_q ≤ 3` 且 `n_states ≤ 6` → 已融合，没问题
+- 否则 → **每层每次应用一个独立 permuted copy**，48 次层访问 × 若干次 = 那 ~200 次
+
+#### 3.1.3 核实方法
+
+```bash
+# 1. 确认验证批下 n_q / n_states 的实际取值
+#    mix() 的 query 来自 layer.attn_res_query，看它的 ne[1]
+#    若 n_q = n_head 之类的大值（>3），融合永远不命中
+
+# 2. 用 tracer 数 PERMUTE/CONT 在验证批图里的次数
+GGML_CUDA_INK2_TRACE=1 ... -p 0 -n 64  # 看 CONT 计数
+
+# 3. 对比 decode(L=1) 与 verify(L=6) 的 CONT 数
+#    decode 走 reshape 分支（n_tokens==1），应该为 0
+#    verify 若出现大量 CONT，就是这里
+```
+
+#### 3.1.4 如果确认是这里
+
+| 方案 | 做法 | 代价 |
+|---|---|---|
+| **扩 n_q 上限** | `depth_mix_supported` 的 `n_q<=3` 放宽，加模板实例 | 模板数 × N，编译变慢 |
+| **扩 n_states** | 同理，`n_states<=6` 放宽 | 同上 |
+| **换 layout** | 让 `mix()` 直接产出 `[n_embd, n_tokens, n_q]`，从源头避免 permute | 要改 `mix` 的 GEMM 输出布局，影响面大 |
+
+**推荐先做第一条**，因为 `n_q` 是 query 的行数，通常很小。
+
+### 3.2 P9：4-D transpose（代码已核实，但收益需重估）
+
+#### 3.2.1 代码事实
+
+`ggml/src/ggml-cuda/cpy.cu:461-464`：
+
+```cpp
+const bool can_be_transposed = nb01 == (int64_t)ggml_element_size(src0) &&
+    src0->ne[3] == 1 && nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0) &&
+    ggml_is_contiguous(src1);
+```
+
+`cpy.cu:206-247` 的 `ggml_cpy_scalar_cuda` 在 `transposed` 分支里**已经支持 3-D 折叠**：
+
+```cpp
+GGML_ASSERT(ne == ne00*ne01*ne02);  // ne[3] is 1 assumed
+int64_t ne00n, ne01n, ne02n;
+if (nb00 <= nb02) {
+    ne00n = ne00; ne01n = ne01; ne02n = ne02;
+} else {
+    ne00n = ne00; ne01n = ne01*ne02; ne02n = 1;   // ← 折叠成 2-D 大矩阵
+}
+```
+
+kernel `cpy_scalar_transpose`（`cpy.cu:45-104`）用 `nmat = ne/(ne00*ne01)` 按矩阵循环：
+
+```cpp
+const int64_t nmat = ne / (ne00 * ne01);
+const int64_t n = ne00 * ne01;
+for (int i = 0; i < CUDA_CPY_BLOCK_NM; ++i) {
+    const unsigned int imat = blockIdx.z * CUDA_CPY_BLOCK_NM + i;
+    ...
+}
+```
+
+常量（`cpy.cu:10-12`）：`CUDA_CPY_TILE_DIM_2D = 32`、`CUDA_CPY_BLOCK_NM = 8`、`CUDA_CPY_BLOCK_ROWS = 8`。
+
+**所以 tiled 转置 kernel 本身就是为多矩阵设计的**，只是被 `ne[3]==1` 挡在 4-D 之外。
+
+#### 3.2.2 但收益要重估
+
+原笔记说（§1.8）：
+
+> 一个 `ggml_cont(ggml_permute(...))` 搬 2,304×1,536 F32，14.2 MB 进 14.2 MB 出用 116.4 us = 243 GB/s，而 plain D2D copy 只要 35.4 us。45.6 ms / 332.3 ms 的一个图。
+
+**需要核实这是哪一处。** `inkling2.cpp` 里 4-D permute+cont 的候选：
+
+| 行 | 代码 | 形状 | 是否 4-D |
+|---|---|---|---|
+| 306 | `ggml_cont(ggml_transpose(states))` | 3-D | ❌ ne[3]=1，但 **nb00 > nb02** |
+| 540 | `ggml_cont(ggml_permute(mixed,0,2,1,3))` | 4-D 输入 3-D 输出 | **已融合**（见 §3.1） |
+| 917 | `ggml_cont(ggml_permute(table,1,0,2,3))` | 4-D | ✅ |
+| 951/964 | `ggml_cont(ggml_permute(kq_b,2,0,1,3))` | 4-D | ✅ |
+
+**line 306 是最可能的那个**：`states` 是 3-D `(n_embd, n_blocks+1, n_rows)`，`transpose` 后 `nb00` 变成大值、`nb01 = sizeof(F32)`。
+
+按 `can_be_transposed` 逐条检查：
+
+- `nb01 == sizeof(elem)` ✓（transpose 后第 0 维是原来的第 1 维）
+- `ne[3] == 1` ✓（3-D）
+- `nb02 == ne00*ne01*sizeof(elem)` ✓
+- `ggml_is_contiguous(src1)` ✓
+
+**理论上应该是 TRUE。** 如果它真的走了标量路径，说明有别的条件挡住了。
+
+#### 3.2.3 核实方法
+
+```bash
+# 在 ggml_cpy_scalar_cuda 入口打印 can_be_transposed 和 nb00/nb02
+# 确认 line 306 那条实际走了哪个分支
+```
+
+如果确认走了标量路径，**第一件事是找出为什么** —— 可能是 `ggml_is_contiguous(src1)` 为 false，或者 `nb02` 的计算在 3-D 下不成立。
+
+**注意**：`nb00 > nb02` 时走 `ne01n = ne01; ne02n = ne01*ne02` 折叠。这时 kernel 的 `ne00n` 是原 `ne00`（= n_blocks+1），`ne01n` 是 `ne01*ne02`（= n_embd × n_rows）。**这是一个 (n_blocks+1) × (n_embd×n_rows) 的转置**，tile 是 32×32，能铺满。
+
+### 3.3 P5：`wo_ud` 量化（需先核实）
 
 来源：`Avyukth/inkling2-mini-3090-turbo`
 
-> `wo_ud`：`[2304,3072] × 48 visits = 680 MB read per decode step`，`1.10 ms/step`，`170 MiB` 额外显存
+> **Unquantized attention output writer (`wo_ud`)：** `inkling2_attention.py` leaves `self.wo_ud` (`[2304, 3072] × 48` logical loop visits = **`680 MB` read per decode step**) in BF16 cuBLAS (`22.9 µs`, `1.10 ms/step`) and holds `170 MiB` of extra static VRAM.
 
-**但你的 tracer 里 `MUL_MAT bf16` 只有 238 us / 2.2%**，数字对不上。
+**但你的 tracer 里 `MUL_MAT bf16` 只有 238 us / 2.2%**（§1.3），数字对不上。
 
-**先核实**：tracer 里确认 `MUL_MAT bf16` 的实际字节数，再决定。
+**如果 `wo_ud` 占 680 MB，量化它能把 1.70 GiB 降到 ~1.36 GiB。** 虽然 §1.4 说带宽不是瓶颈（153 vs 909 GB/s 峰值），但 **MoE gather 是随机读**，`wo_ud` 是连续读 —— 两者叠加时的实际带宽利用率可能不同。
 
-### 2.3 P2：shortlist head（先试 1.1 再说）
+**先核实**：tracer 里确认 `MUL_MAT bf16` 的实际字节数，再决定。3090 的数字是 TP1 单卡，你是单卡，但形状可能不同。
 
-来源：`Chromadera/nib`（`src/dspark_mtp.cpp:391-461`）
+**3090-turbo 的另两个优化（你的对应）**：
 
-3 层 DSpark drafter 带 **32,834 token shortlist head**（~687 MiB）：
+| 优化 | 内容 | 你的对应 |
+|---|---|---|
+| `w8_gemm.py` split-K 消除 | `ceil(N/64) < 164` 时 stock 强制 `SPLIT_K=2..4`，每个 `qkvr` 投影（48×/步）多一次 `_reduce`（`536 GB/s`，`24.4 µs`） | 你的 `q8_0` 23.5% 里有类似问题 |
+| `MAXSEQS=4 → 8` | 并发上限（`c=8` 突发排队，`1,232 ms` 平均 / `1,983 ms` 尾部 TTFT） | 你单请求，不适用 |
 
-1. 加载 `draft_shortlist.bin`（65536 个 uint32 排名）
-2. 从 `lm_head` gather top-K 行做小投影（int8）
-3. draft 时只在这上面算 logits，不跑完整 vocab
+### 3.4 P7：shortlist head
 
-**降级理由**：先试 §1.1 的无损采样，可能已经够了。
+来源：`Chromadera/nib`（同卡 186.8 tok/s）
 
-### 2.4 P3：GaaD（grammar 作 draft）—— 真正的空白点
+3 层 DSpark drafter 带 **32,834 token shortlist head**（~687 MiB VRAM）。
+
+实现（`src/dspark_mtp.cpp:391-461`）：
+
+1. 加载 `draft_shortlist.bin`（**65536 个 uint32 排名**）
+2. 从 `lm_head` 里 gather 出 top-K 行，做成一个小的 `short_head_`（int8 量化）
+3. draft 时只在这个 shortlist 上算 logits，不跑完整的 vocab 投影
+
+```cpp
+short_K_ = (int)list.size();
+const int rows = short_K_ + MAX_CTX_ROWS;
+short_head_.rows = rows;
+launch_dspark_gather_q8(w.lm_head, short_ids_, short_K_, short_head_.qs, short_head_.d, 0, short_map_, stream_);
+```
+
+**为什么这能提接受率**：draft 的 logits 只在「最可能被生成的 32k token」上算，避免了全 vocab（201K）的噪声。nib 还有 `debug_shortlist_check()` 验证 shortlist 行确实是 lm_head 的对应行（`src/dspark_mtp.cpp:820-856`，打印 `max |d|`）。
+
+**移植到 llama.cpp 的路径**：
+
+- llama.cpp 的 drafter 已经走 `llama_model`，可以加一个 `draft_shortlist` 张量
+- 关键在 `llama-speculative` 的采样阶段：把 draft logits 限制到 shortlist
+- **这是纯数据 + 采样逻辑改动，不碰 kernel**
+
+**`NOTES-local.md` §A2 的对应线索**：drafter 是 F32 1212 MiB，要换 Q8_0（3 层 × 3 个 9216×2304 矩阵 = 764 MB，每 step 全读一遍）。nib 的 shortlist 是**更进一步** —— 不只是量化，是**减少 draft 的输出维度**。
+
+**降级理由**：先试 §2.1 的无损采样，可能已经够了。
+
+### 3.5 P11：GaaD（grammar 作 draft）—— 真正的空白点
 
 来源：`lmvdz/inkling-loopcd-hillclimb` 提到的 arXiv:2611.28349
 
-> Grammar-as-a-Drafter: predicts forced JSON tokens for free
+> **GaaD** | Grammar-as-a-Drafter: predicts forced JSON tokens for free
 
-**你仓库有 `grammars/json.gbnf`，但 `speculative.cpp` 里 grammar 相关代码是零**（grep 为空）——
-两者完全解耦。被 grammar 强制的 token 理论上零成本，但要改 `speculative.cpp`。
+**你仓库已经有 grammar 支持**（`grammars/` 目录 9 个文件：`arithmetic.gbnf`、`c.gbnf`、`chess.gbnf`、`english.gbnf`、`japanese.gbnf`、`json.gbnf`、`json_arr.gbnf`、`list.gbnf`、`README.md`）。
 
-### 2.5 P4：Quest 稀疏注意力（长上下文大头）
+但 `speculative.cpp` 里**完全没有 grammar 相关代码**（grep 结果为空）—— 说明 **grammar 和投机目前是解耦的，没有联动**。
+
+**这是真正的空白点**：把 grammar 约束的 token 直接作为 draft，理论上零成本。但需要改 `speculative.cpp`，工作量中等。
+
+### 3.6 P10：Quest 稀疏注意力（长上下文大头）
 
 来源：`Chromadera/nib`
 
-> Centroid-Damped Quest Sparse Global Attention + SWA：SWA cap 1536，
-> Quest（`k_mean` / `k_rad` / `α = 0.25`，最多 254 页，推荐 224 页），FWHT 旋转 KV cache。
-> prefill 64K 内精确 dense FA，超 64K 用 per-token FP16 WMMA scorer。
+> **262k Centroid-Damped Quest Sparse Global Attention + SWA**: Sliding-window attention (`1536` cap) paired with native NoPE-basis centroid-damped Quest (`k_mean`, `k_rad`, α = 0.25, up to 254 pages; recommended `--sparse-pages 224`) on global attention layers and FWHT-rotated `Q8_0` / `Q4_1` KV cache. Prefill runs **exact dense FA** up to 64K tokens and an exact per-token FP16 WMMA scorer (`>= 224` pages) beyond 64K.
 
-**这与 `NOTES-local.md` 相关**：你测过「stock sparse FA 不能复用」。Quest 是另一条路——
-不是稀疏 FA，是**页面打分后只读高分页**。
+关键参数：
 
-**收益**：nib 在 261k 上 3389.5 tok/s，你 1195（+184%）。
+- **SWA cap = 1536**（滑窗）
+- **Quest**：`k_mean` / `k_rad` / `α = 0.25`，最多 254 页，推荐 224 页
+- **FWHT 旋转**的 KV cache
+- prefill 在 64K 内用**精确 dense FA**，超过 64K 用**精确 per-token FP16 WMMA scorer**
+
+**这与 `NOTES-local.md` 直接相关**：
+
+> §"How far back dense attention still reads, and what it means for sparsity"（2026-11-29）
+> §"The stock sparse flash attention cannot be reused for this model"（2026-11-29）
+
+你测过「dense attention 能回溯多远」，结论是 stock sparse FA 不能复用。**Quest 是另一条路** —— 它不是稀疏 FA，是**页面级打分后只读高分页**。
+
+**移植难度高**：需要在 ggml 里实现 page-level 的 KV 选择 + scorer kernel。但**收益明确**：nib 在 261k 上 3,389.5 tok/s，你 1,195（+184%）。
+
+**nib 的长上下文验证**：256k noisy needle recall（`--sparse-pages 224`）在 251,659 noisy token 下 3/3 精确命中（3%、48%、91% 深度），152.4 tok/s MTP decode。
+
+### 3.7 P4：`2304×384` 小 n Q8_0
+
+#### 3.7.1 事实
+
+`NOTES-local.md`（2026-11-30 第六次实验，§1.8 已引）：
+
+> Dense Q8_0 已经不值得追。`2304x3072` 跑到 int8 峰值的 133%，`2304x1024` 83%，`3072x2304` 133%，**`2304x384` 只有 50%**。整组 23.8 ms / 332.3 ms。
+
+#### 3.7.2 为什么值得单独看
+
+n=384 在 2304 的 hidden 下，明显是 **GQA 的 KV 投影**（8 KV head × 48 维 = 384）或类似的窄投影。
+
+M=1536 时 n 太小，tile 铺不满 —— 这是**唯一一个「已知未达 roofline 且成因明确」的 kernel**。
+
+#### 3.7.3 思路
+
+decode 侧已经有 `FUSED MUL_MAT x5 q8_0`（48 组，每组 5 个，§1.3），说明框架支持把多个投影合成一次调用。
+
+**动作**：把 q/k/v 三个 2304×384 拼成 2304×1152 一次做。需要确认：
+
+1. 这三个投影的输入是否同一个张量（是的话直接 concat 权重）
+2. `match_gate`/`match_mix` 的匹配逻辑能否扩展到这种合并
+
+**注意**：如果它们已经在 `FUSED MUL_MAT x5` 里了，那 50% 是因为融合后仍然 n 小，需要看融合后的实际 n。
+
+### 3.8 P6：深上下文 6 ms/token 归因
+
+#### 3.8.1 事实
+
+`NOTES-local.md`：
+
+> decode at 145k 读 **57.6 tok/s**（17.4 ms/token），64 上下文是 88（11.4 ms），**6 ms 未归因**。KV 读 2.3 GiB/token，800 GB/s 下 2.9 ms，带宽和 attention 都解释不了。
+
+split-K 已排除（§1.10）：
+
+> `GGML_CUDA_DISABLE_BANDED_MMA=1`（split 路径）对默认：decode at 145k **58.9** vs **57.6**（+2.3%，在噪声内）。
+
+#### 3.8.2 三次归因尝试都失败
+
+`NOTES-local.md` 记录了三种方法都失败：
+
+1. `llama-bench -p 145000 -n 32` → prefill 和 decode 图合并（都是 ~12,546 节点，tracer 按节点数分组）
+2. `GGML_CUDA_INK2_TRACE_AT` 从不触发（`resolved` 没到打印点）
+3. 缩小 `GGML_CUDA_INK2_TRACE_NODES` 到 decode 范围 → 在这个深度错过
+
+#### 3.8.3 建议
+
+**先修 tracer，不要猜。** 笔记自己说了「在归因之前不要动深上下文 decode」，这个纪律是对的。
+
+具体：在 server 的 decode 路径上加 `evt_close` 钩子（笔记说「server's decode at depth still does not reach `evt_close`」）。
+
+### 3.9 P?: DFlash2 `block_size`
+
+#### 3.9.1 外部数据（`ellis-x/Inkling2Mini-for-Inkling2Mini`，s030）
+
+那个仓库用同一族 drafter，测了 block size 与接受率：
+
+| block size | 平均接受 | 接受率 | 每轮 token |
+|---|---|---|---|
+| 2 | 0.852 | 0.853 | 1.852 |
+| 4 | 1.760 | 0.439 | 2.760 |
+| 8 | 2.469 | 0.201 | 3.469 |
+
+**注意 bs=2 接受率 0.853，bs=8 只有 0.201，但每轮 token 数是 1.85 vs 3.47。**
+
+#### 3.9.2 对本机的意义
+
+本机 DFlash2 的 mean accept length 是 **4.85**，比那个引擎 bs=8 的 3.47 还高。说明：
+
+- 要么本机的验证/提交实现更高效
+- 要么文本不同（本机是代码/提示计数）
+
+**问题**：DFlash2 的 `block_size=8` 是模型自带的（safetensors 里的配置），不是 llama.cpp 参数。**能不能改？**
+
+如果能改到 4：
+
+- 验证成本减半（4 行 vs 8 行）
+- 接受率可能升到 0.44
+- 每轮 2.76 token
+
+按本机 136 tok/s 反推，**这可能是个甜点**。
+
+#### 3.9.3 核实方法
+
+```bash
+# 看 dspark 模型元数据里的 block_size
+# tools/convert_mtp_to_dspark.py 或 gguf 的 metadata
+# 以及 ggml/src/ggml-cuda/ 里 verify 路径是否硬编码 8
+```
+
+### 3.10 P?: Markov 融合
+
+来源：`TheInfamousJrod/inkling2-sm86-lossless-tuning`（4×3090 NVLink，327.9 tok/s）
+
+核心是 **`VLLM_MARKOV_FUSED=1`（2.93×）**。
+
+Markov 是 DSpark drafter 的一部分（Intel 那边叫 `INKLING2_NATIVE_MARKOV`，commit `1724665`：`Fuse DSpark Markov RNN, Top-K, Gumbel-Max in SYCL`）。
+
+**你的对应**：你的 DSpark drafter 走 llama.cpp 的实现，**可能没有融合 Markov RNN**。如果 Markov 部分有 2.93× 的空间，值得看。
+
+**移植难度**：需要读 llama.cpp 的 dspark 实现，确认 Markov 是否已融合。
+
+**注意**：`speculative.cpp:1491` 有 `has_rnn_context = llama_model_meta_val_str(model_dft, "dflash.dspark.markov_rank", ...)` —— 说明 Markov 相关的东西是存在的，需要确认是否融合。
+
+### 3.11 A 组经济性重算（原分析已过时）
+
+#### 3.11.1 原分析的假设
+
+`NOTES-local.md` §A4：
+
+> 实测接受率 37.9%（真实不重复文本），1.758 token/step
+>
+> | 场景 | 每 step | 每 token | tps |
+> |---|---|---|---|
+> | 基线（不 draft） | 14.4 ms | 14.4 ms | 85.9 |
+> | 现在（draft 3 行） | 30.6 ms | 17.4 ms | 57 |
+> | A1+A2+A3 全修 | 23.6 ms | 13.4 ms | 74.5 |
+>
+> **结论：修完 A 组，通用写作仍是净亏（74.5 < 85.9）。价值只在重复性输出场景（改代码、引用、结构化数据）——那正是 draft 的正当用途，能从 57 拉到 ~127。**
+
+A 组三项（`NOTES-local.md`）：
+
+**A1. 验证批注意力逐行跑（最大单项，+0.75 ms/token）**
+
+**A2. Drafter 是 F32（+2.07 ms/token）**
+
+> 当前转出来的 `dspark-Inkling-2-Mini-F32.gguf` 是 1212 MiB。3 层 × 3 个 9216×2304 矩阵 = 764 MB，每 step 全读一遍。官方文档用的是 `Q8_0` 版本。
+> 修法：给 `tools/convert_mtp_to_dspark.py` 加 Q8_0 输出（742 MB → 421 MB）。纯数据改动，无引擎风险。预估省 ~1 ms/step。
+
+**A3. moe_gemv 在模型里是 2.21×/step，微基准只要 1.66×**
+
+> 微基准 `tests/moe_batch.rs` 证明 3 行互不重复专家时 gu 是 1.66×、dn 是 1.63×，带宽从 48% 升到 86% 峰值。模型里却是 2.21×。
+> 来源猜测（未验证）：`max_dup = k/xg = 3` 会选到 `MAX_NM=4` 特化管线；相关路由下 24 个 slot 里约 1/3 命中 `s_dup` 直接 return，但工作组网格照发；`load_tables()` + 2 次 barrier 每工作组都付一遍。
+> 修法：先确认是哪一个。若确为 `MAX_NM` 特化，考虑在 host 侧把同一专家的 slot 折叠（现在是设备端折叠）。
+
+#### 3.11.2 为什么过时
+
+| 参数 | 原分析（11-26） | 现在（11-29/30） |
+|---|---|---|
+| 接受率 | 37.9% | **66.2%** |
+| draft 行数 | 3 | **5**（DSpark）/ 8（DFlash2） |
+| 基线 tok/s | 85.9 | 89.4 |
+| 带投机 tok/s | 57 | **136.39** |
+
+**接受率从 37.9% 涨到 66.2%，每 step 的 token 数从 1.758 涨到约 2.96**（`1/(1-0.662)` 的近似，实测 mean accept length 2.61–4.85）。
+
+这完全改变了 A 组三项的优先级：
+
+- **A1（验证批注意力逐行跑）**：draft 从 3 行变 5 行，逐行成本 ×5 而不是 ×3，**价值上升**
+- **A2（drafter 是 F32）**：已换 `dspark-...-Q8_0_Old.gguf`，**这项可以划掉**
+- **A3（moe_gemv 2.21× vs 微基准 1.66×）**：验证批行数变了，2.21× 这个数字需要重测
+
+#### 3.11.3 动作
+
+用当前配置（n=5，66.2%）重跑 A1/A3 的测量，重新填这张表。**这是决定后续所有优先级的前提。**
+
+### 3.12 B 组：prefill 的 3 倍差距（背景）
+
+`NOTES-local.md` §B（2026-11-26）：
+
+**B0. prefill 是算力受限，不是带宽受限**
+
+> 每 token 每 layer-run 的专家 FLOPs = 8 × [(2304×2304) + (2304×1152)] × 2 = 127.4 MFLOP；48 layer-run → 6.11 GFLOP/token。pp 2048 → 12.52 TFLOP，专家权重只需读 13.7 GB（一次遍历）。
+
+**B0b. 「Vulkan 后端拖累」的假设已被证伪**
+
+**B0c. prefill 随长度的衰减被此前的口径放大了**
+
+**B1. Banded flash attention（主因）**
+
+**B2. 专家 GEMM：根因是 tile 太小，不是反量化，也不是占用率**
+
+**B3. 每 token launch 8100 → 1215**
+
+**tile 曲线（Strata Vulkan，NVFP4 专家 GEMM，FP16 峰值 61 TFLOPS）**：
+
+| 每 tile 位置 | 固定网格 128 tiles | busy 网格 256 tiles |
+|---|---|---|
+| 8 | 6.5 TFLOPS（11%） | 7.8（13%） |
+| 16 | 14.9（24%） | 15.0（25%） |
+| **32** | **26.5（43%）** | **24.8（41%）** |
+| 48 | 17.5（29%）← 坑 | — |
+| 64 | 22.1（36%） | — |
+| 96 | 26.1（43%） | — |
+| **128** | **29.3（48%）** | — |
+
+**32 和 128 是甜点，48–64 是坑。** llama.cpp 的 96 token tile 正好落在 26.1 TFLOPS 上 —— **它已经坐在甜点上**，这是它三个 tile 开关全扫后默认最优的原因。
+
+复跑：`cargo test --release --test prefill_tile_curve -- --ignored --nocapture`
 
 ---
 
-## 3. 基础 kernel：最大的隐藏空间
+## 4. 基础 kernel 的隐藏空间
 
 这是最容易被忽略的一条。
 
-| | nib（同卡 RX 7900 XTX） | 你的仓库 |
-|---|---|---|
-| **非投机 tg128** | **~141** | **89.4** |
-| 单流加权 decode（带 MTP） | **186.8** | 136.39 |
-| prefill @2k | 3974.6 | 3266 |
-| prefill @261k | **3389.5** | 1195 |
+### 4.1 nib 同卡对比
 
-**nib 的无投机路径就比你快 58%。** 所以 136 → 186 的差距不全是投机的功劳。
+`Chromadera/nib`（54★，原生 C++17/HIP，无框架依赖，支持 RDNA3 `gfx1100`-`gfx1103` 和 RDNA4 `gfx1200`/`gfx1201`）。
 
-### 3.1 根因：图的节点数
+**RX 7900 XTX，与你的卡完全相同**：
+
+| 项 | nib | 你的仓库 | 差距 |
+|---|---|---|---|
+| 单流加权 decode | **186.8** | 136.39 | **+37%** |
+| 单流 code | **191.2** | — | — |
+| 单流 json | **223.8** | — | — |
+| 单流 file_edit | **213.1** | — | — |
+| 单流 math | **206.0** | — | — |
+| 单流 summarization | **188.0** | — | — |
+| 单流 reasoning | **175.3** | — | — |
+| 单流 chat | **158.5** | — | — |
+| 单流 prose | **137.9** | — | — |
+| TTFT p50 / update p99 | 69.0 / 23.2 ms | — | — |
+| 8 流合计 | 268.0 | — | — |
+| 4 流合计 | 223.9（58.4/流） | — | — |
+| prefill @2k | 3,974.6 | 3266 | +22% |
+| prefill @8k | 4,234.8 | — | — |
+| prefill @16k | 4,127.6 | — | — |
+| prefill @32k | 3,968.4 | — | — |
+| prefill @64k | 3,645.3 | ~2550 | +43% |
+| prefill @128k | 3,500.8 | — | — |
+| prefill @261k | **3,389.5** | 1195 | **+184%** |
+| 非 MTP `tg128` | ~141 → 134 | 89.4 | +58% |
+
+**注意最后一行**：nib 的**无投机** decode 是 ~141 tok/s，你是 89.4。这说明它的**基础 kernel 就比你快 58%**，不只是投机的功劳。
+
+**nib 的配置**：`--slots 8 -c 262848 --kv-type q8_0 --sparse-pages 224`，lossless DSpark MTP + Vision 加载，23.08 GiB 总 VRAM。
+
+### 4.2 根因：图的节点数
 
 | | decode 图节点数 |
 |---|---|
 | nib（手写引擎） | **288–452** |
+| nib（batched MTP verification，m=2..8） | 698–1208 |
 | 你的仓库（llama.cpp） | **12,464** |
 
-**27–43 倍差距。** 你的 1215 次 launch 已经融合很多，但手写引擎把整个 decode 融成一两个大 kernel。
+**27–43 倍差距。**
 
-### 3.2 两个可借鉴的具体点
+原因：nib 是手写引擎，整个 decode 是一个融合的大 kernel；llama.cpp 是通用框架，每个 op 一个节点。
 
-**① SoA 重排**（nib）
+**你的 1215 次 launch 已经融合了很多**（§1.5 的逐位定价证明每个融合都值 4-20%），但和 nib 的 288-452 个节点比，还是有差距。
 
-> 16-Byte-Aligned GPU SoA Repacking：mmap 加载后，在 GPU 上重排成 coalesced 布局
+**这解释了你为什么 89.4 vs nib 141。**
 
-`NOTES-local.md` 说测过「专家连续布局」无效。但 **SoA（Structure of Arrays）不是连续布局**——
-它是把同位置的字段（scale、weight）分开存，让一个 warp 读到的都是同类型数据。这可能就是差异所在。
+### 4.3 SoA 重排
 
-**② 寄存器占用**（nib 0 spill / 112-140 寄存器 vs 你 0 spill / 150-165）
+nib：
 
-`NOTES-local.md` §"The expert kernel, measured for the first time" 已经测出这个差距，但没继续。
-nib 的 kernel 更紧凑。
+> **16-Byte-Aligned GPU SoA Repacking (Dynamic NVFP4, Q8_0, and ISTA-DASLab GSQ-RCO)**: Loads `NVFP4-Mixed` (`L0..19` NVFP4), `NVFP4-23` (`L0..22` NVFP4), `NVFP4-All` (`L0..23` NVFP4), or ISTA-DASLab GSQ-RCO GGUFs (`IQ3_S`, `IQ3_XXS`, `Q2_K_XL`, `IQ2_S` — supporting `IQ2_S`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) directly via `mmap` and repacks weights on GPU into coalesced layouts.
+
+**这与 `NOTES-local.md` 对应**：§"C 组结论" 里提到「专家布局」，你测过「专家连续布局」无效。
+
+**但 nib 做的是 SoA（Structure of Arrays）**，不是简单的连续布局。区别在于：
+
+- 连续布局：把同层专家放一起
+- **SoA 重排**：把同一位置的字段（scale、weight）分开存，让一个 warp 读到的都是同类型数据
+
+**这可能是你测「连续布局无效」但 nib 有效的原因。**
+
+### 4.4 零 spill 与寄存器
+
+nib：
+
+> **0 register spills / 0 hollow stubs** verified via `scripts/spill_audit.sh`
+> Multi-arch fatbin builds (`gfx1100;gfx1101;gfx1200;gfx1201`) pass `./scripts/spill_audit.sh` with **0 spills / 0 private bytes / 0 stubs across all 24 kernel objects** on both **ROCm 7.2.4 / AMD clang 22** and **HIP 7.16 / AMD clang 24**.
+
+你的 `NOTES-local.md` §1.9：
+
+> **Spill is zero everywhere** ... **Registers are 150 to 165** where the reference implementation of the same idea runs 112 to 140
+
+**nib 做到了 0 spill，而你已经是 0 spill 但寄存器 150-165（比参考多 10-25 个）。** 这说明 nib 的 kernel 更紧凑，有恢复余量。
+
+### 4.5 nib 的其他技术点
+
+**WGP 感知的共驻留守卫**：
+
+> **Custom RDNA3 & RDNA4 HIP Kernels** (`gfx1100`–`gfx1103`, `gfx1200`, `gfx1201`): Hand-written Wave32 kernels (`v_dot4_i32_i8`, `v_dot2_f32_f16`, native RDNA3 256-bit and RDNA4 128-bit FP16 WMMA prefill with `--ubatch 1024`, pipelined `TM=32/64/128` FP16 IQ MoE + bit-exact packed FP16 IQ dequant, 8-warp `<128,128,4,2>` dense Q8 WMMA, plus **RDNA4 native FP8 WMMA prefill** via `--fp8-prefill --ubatch 1024` on `gfx1200`/`gfx1201`, fused RMSNorm+QKV, fused MoE gate/up/down, zero-extra-scratch split-K FlashAttention with relative bias and sinks, and arch-native L0/L1 cache coherence) with **WGP-aware co-residency guards** (safe across 48/42/35/32/30/16-WGP GPUs)
+
+**RDNA3 `--ubatch 1024` prefill 提升（bit-exact ub=512 对等，261,120 深度 100% top-1 匹配）**：
+
+| 量化 | d=0 | 131K | 261K |
+|---|---|---|---|
+| `NVFP4-Mixed` | 4,702 → 5,246（+11.6%） | 3,506 → 3,796（+8.3%） | 3,350 → 3,452（+3.0%） |
+| `NVFP4-23` | 4,836 → 5,499（+13.7%，峰值 5,537） | 3,617 → 3,983（+10.1%） | 3,354 → 3,603（+7.4%） |
+| `GSQ-RCO IQ3_S` | 3,578 → 5,206（**+45.5%**） | 2,858 → 3,812（**+33.4%**） | 2,672 → 3,492（**+30.7%**） |
+| `GSQ-RCO IQ2_S` | 3,677 → 5,372（**+46.1%**） | 2,885 → 3,868（**+34.1%**） | 2,688 → 3,521（**+31.0%**） |
+
+**Multi-Slot 连续批处理**：
+
+> **Multi-Slot Continuous Batching (`--slots 1..8`)**: Zero-copy Global KV + Quest page partitioning (`65,536` tokens/slot at 4 slots, `32,768` tokens/slot at 8 slots, full `262,848` context on slot 0 when solo), per-slot SWA rings + short-conv histories + prefix KV caches, chunked prefill interleaving, and automatic switch between solo MTP and batched multi-slot HIP Graphs. Prefix caches cover **multimodal** prompts too: image segments are keyed by a 128-bit content hash.
+
+**Full-Graph Static HIP Graphs**：
+
+> Single-token decode (**288–452 nodes**), batched MTP verification (`m=2..8`, **698–1208 nodes**), DSpark & DFlash 2 draft/commit steps, and per-slot-combination multi-stream decode (`B=2..8`) execute with near-zero CPU launch overhead.
+
+**Vision 单 arena 别名工作区**：
+
+> **Native Vision Encoder (Aliased Single-Arena Workspace)**: 23-layer ViT (`mmproj-Inkling-2-Mini-Q8_0.gguf`) ... Non-overlapping ViT activation buffers are packed into a single 256-byte-aligned transient workspace (`~132 MiB` at `1080p`, `~416 MiB` max at `4K`/`2560×2560` — `-56%` peak scratch, bit-identical) that is freed immediately after each encode.
+
+**tight-VRAM 感知**：
+
+> **16–20 GB Tight-VRAM Awareness (`--cpu-embd` & `< 22 GiB` Auto-Defaults)**: ... `--cpu-embd` places `token_embd.weight` (`469.3 MiB`) in GPU-mapped pinned host RAM (`lm_head` stays in VRAM) at `< 0.8%` plain decode cost
+
+### 4.6 其他同卡/近似参照
+
+**`BenoitRanque/inkling2-loom-rx7900xtx`**（同卡，AMD Loom）：
+
+| context | short | 2k | 37k | 60k |
+|---|---|---|---|---|
+| adaptive drafting (default) | 158 | **217** | 151 | 131 |
+| drafting off | 148 | 140 | 119 | 107 |
+
+prefill：1-18k prompt 4.7-5.3k tok/s。greedy，单流，`hrx-loom 0.2.0`，Fedora，卡不接显示器。
+
+**2k 处 217 tok/s**，比你高 59%。但：
+
+- 需要 Linux x86-64（glibc >= 2.39，in-kernel `amdgpu`）、Python >= 3.12、~19 GB 磁盘，**不需要 ROCm SDK**
+- 只有 64k 上下文（vision 被砍掉）
+- `hrx-loom 0.2.0` 是 Python 包
+
+**关键数据**：它的 `drafting off` 是 148 tok/s（short），说明 **Loom 的基础 decode 比你快 65%**（148 vs 89.4）。这再次说明你的**非投机路径**有空间。
+
+**`SaloQT/rdna4-amd-infer`**（RDNA4 16GB，不适用但数据点有意思）：
+
+RX 9070 XT（`gfx1201`），221.3 tok/s decode，5,396 tok/s prefill（24.1K prompt）。315 个 `gfx1201` 专用 kernel（218 Inkling + 81 Saluki + 16 vision），基于 `hanw/amd.c`。
+
+> 4.5-6.7x faster than stock llama.cpp on Inkling-2-Mini `IQ3_XXS`: 102 vs 23 tok/s plain decode, 221 vs 33 tok/s with DSpark, 5,396 vs 983 tok/s cold prefill
+
+**stock llama.cpp 只有 23 tok/s？** 这是 RDNA4 上未经优化的 baseline。你的 89.4 说明 Makdok 分支已经做了很多。
+
+长上下文：256K 填充 + DSpark，261K 时 107.5 tok/s。Image input 零额外 VRAM（RDNA4 WMMA vision 29-76 ms）。
 
 ---
 
-## 4. 已封方向（不要重试）
+## 5. 接受率：跨方案的核心变量
 
-来自 `NOTES-local.md` §J9 和「What did not help」，均已实测：
+### 5.1 本机的两个 drafter
 
-| 方向 | 结果 |
+`NOTES-local.md`（2026-11-29）：
+
+| setup | tok/s | acceptance | mean accept length |
+|---|---:|---:|---:|
+| no drafter | 88-93 | - | - |
+| DSpark drafter | 134-136 | 66.8 % | 2.61 |
+| **DFlash2 drafter** | **155-168** | **78.9 %** | **4.85** |
+
+DFlash2 在这张卡上比 DSpark 好约 +20%。两个数字都是计数 prompt（1200 token，thinking off）；短答案和代码更低。
+
+**DFlash2 vs DSpark，三个上下文档位**（条件完全一致：同模型、同卡、`--spec-draft-n-max 5`、散文总结 prompt、`cache_prompt: false`、`max_tokens 400`、无 vision encoder、单槽）：
+
+**Context 65536（F16 KV，`--spec-draft-n-ubatch 512`）**
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 88.9 | **111.6** | **+25.5 %** |
+| ~30k | 88.5 | **94.7** | **+7.0 %** |
+
+**Context 131072（`-ctk q8_0 -ctv q8_0`，`--spec-draft-n-ubatch 256`）**
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 87.3 | **109.4** | **+25.3 %** |
+| ~30k | **91.4** | 88.3 | -3.4 % |
+| ~100k | 59.0 | **77.5** | **+31.4 %** |
+
+**Context 262144（`-ctk q8_0 -ctv q4_0`，`--spec-draft-n-ubatch 256`，`INKLING2_DRAFT_KV_WINDOW=32768 INKLING2_FAR_Q8_HEADS=2`）**
+
+| depth | DSpark | DFlash2 | delta |
+|---|---:|---:|---:|
+| ~2k | 91.6 | **95.4** | +4.1 % |
+| ~30k | 81.2 | **91.1** | **+12.2 %** |
+| ~170k | 47.1 | **60.8** | **+29.1 %** |
+
+DFlash2 赢 9 个格中的 8 个。唯一的输（131072 在 ~30k，-3.4%）在单次运行波动内。
+
+**反直觉的部分：增益在深处最大，不是浅处。** 我预期 DFlash2 的 `block_size=8`（每验证步 7 个 draft）在深处会受损，因为每次验证步要重读长 KV。它做的相反 —— DSpark 退化更快。
+
+不要重复我早先的错误：拿 DSpark 在 231k 深度 `n-max 3`（75.87 tok/s）对比 DFlash2 在 171k `n-max 5`（68.1）然后得出 DFlash2 更慢；深度和 draft 数都不同。
+
+prefill 不受 drafter 影响：同深度内 1% 以内（30k：DSpark 2550，DFlash2 2549 tok/s）。
+
+**DFlash2 support：四个改动，每个都必需**（`NOTES-local.md` §"DFlash2 support: four changes, each one required"）—— 详见原文。
+
+### 5.2 跨方案的接受率对比
+
+| | 接受率 / mean accept |
 |---|---|
-| KV q4_0 双端 @65536 | 81.12 vs 84.50 tok/s |
-| `INKLING2_FAR_MIN=1` | 31.17 vs 92.70（破坏 graph reuse） |
-| `GGML_CUDA_DISABLE_GRAPHS=1` | 80.24 vs 88.28（graphs 值 9%） |
-| 关闭任一融合 bit | −10% ~ −24%，无冗余 |
-| 专家连续布局 / rpw / F16 替 int8 | 无效 |
-| `--moe-cache-mib` / `-ncmoe` | −71% ~ −72%（eGPU PCIe） |
-| 混合投机（dspark+ngram） | 117.8 < 131.1 |
-| MoE tile 开关 | 默认全优（96 token 正好在 26.1 TFLOPS 甜点） |
-| LM head 裁剪 | `n_vocab` 校验失败，且上限 8% |
-| `--reasoning-budget` | Inkling 2 无 `<think>` 标签，无效 |
-| 全量合并 `hun/inkling-port` | prefill +7%，decode −15% |
-| Vulkan 后端 | decode +4%，prefill −43% |
-| LoopCD（对比解码） | 慢 5%，是质量优化不是速度优化 |
+| 本机 DSpark | 66.2% / 2.61 |
+| 本机 DFlash2 | 78.9% / **4.85** |
+| Intel Adaptive-7 | ~2.2（反推） |
+| 3090 配方（代码） | ~4.4–4.5 |
+| 3090 配方（技术散文） | ~2.4 |
+| 3090 配方（故事） | ~1.75 |
 
-**关键认知**：
+**3090 用官方 checkpoint 原样的 NVFP4（不改盘上字节），接受率最高。** 你用 GGUF Q4_K_XL（专家实际 NVFP4），DFlash2 的 4.85 已经很接近。
 
-> 带宽和算力都不是瓶颈：decode 每 token 读 1.70 GiB，153 GB/s，实测峰值 909 GB/s；用 0.95 TFLOPS / 123。
-> 时间在 MoE gather —— 每层 128 个专家取 8 个，每个从 VRAM 不同位置读，带宽再多也修不了。
+### 5.3 为什么 Intel 和 3090 的单步成本接近但吞吐差 2 倍
 
-这解释了为什么「读更少」（q4_0 V、更小 KV）不帮忙。
+Intel 的 13.5 ms 和 3090 双卡的 13.7–14.2 ms **几乎相等**，但 3090 吞吐是 Intel 的近 2 倍（313 vs 166）。差别不在 kernel 效率，在**草稿命中率**。
+
+同一个 DSpark 模型，接受率差一倍，原因有三条（README 都没直说）：
+
+1. **采样温度**：3090 是 temp 0 + reasoning "low"；Intel 是 T=0.6。低温天然命中率高。
+2. **量化一致性**：3090 用官方 checkpoint 原样的 NVFP4（不改盘上字节）；Intel 用 EXL3 社区量化。草稿模型和主模型的数值越一致，接受率越高。
+3. **Intel 的自适应在拖后腿**：它自己的 A/B 就写了 —— 固定宽度反而从 124.3 → 125.3 tok/s。阈值 0.75 主动收缩草稿，是拿吞吐换别的。
+
+**这条推论最重要：想提高 tok/s，先看接受率，不要先看 kernel。**
+
+### 5.4 200 tok/s 是怎么来的（以 Intel 为例）
+
+**关键认知**：batch=1 的 decode 是显存带宽瓶颈，不是算力瓶颈。每生成一个 token 都要把激活的专家权重从显存完整读一遍。所以只有两条路 —— 每 token 少读字节，或者一次读权重产出多个 token。
+
+200 tok/s 走第二条。
+
+用 Intel 自己的数字反推：
+
+- 普通 decode @2K：70.8 tok/s → 单步 **14.1 ms**
+- Adaptive DSpark-7 @4K：165.9 tok/s → 每 token **6.0 ms**
+
+若验证 k 个候选完全免费，8 个候选应接近 8 倍；实测只有 **2.34 倍**。所以真实机制是两个因素叠加：
+
+1. 验证 k 个候选的成本 ≈ `1 + α(k-1)`，α 小但不为零（EXL3 反量化要处理 k 行，attention 要处理 k 个 query）
+2. 平均接受长度只有约 2.2，因为阈值 0.75 会主动收缩
+
+**倍率随上下文变高**（这点反直觉）：
+
+| 上下文 | DSpark | 普通 | 倍率 |
+|---|---|---|---|
+| 4K | 165.9 | 70.8（@2K） | 2.34x |
+| 64K | 134.4 | 60.3 | 2.23x |
+| 256K | 115.7 | 43.6 | **2.65x** |
+
+长上下文下普通 decode 的 attention 开销被摊薄了，投机解码反而更划算。
+
+**完整配方，按贡献拆**：
+
+| 来源 | 性质 | 能否移植到其他硬件 |
+|---|---|---|
+| Adaptive DSpark-7 + 无损采样（probabilistic + block） | 算法 | ✅ 主要收益 |
+| n-gram 投机（代码复制场景） | 算法 | ✅ 完全可移植 |
+| EXL3 4-bit + MCG 反量化 | 量化格式 | ❌ Intel 生态专属 |
+| XMX DPAS / ESIMD / SLM 共享 | kernel | ❌ 架构相关 |
+| 230W 功耗墙 | 硬件 | ❌ |
+| 6144 chunked prefill | 调参 | ✅ |
+| reasoning budget kernel | agent 优化 | ✅ 思路可借鉴 |
+
+**关于 199.9 这个数字**：README 自己写明是 **230W** + **expanding a synthetic zero matrix**（接受率接近 100%）的最好情况。真实编码负载 180W 下是 165.9（4K）到 115.7（256K）。"更新 64 条 API 路由"这类真实 agent 负载是 166.7 tok/s。
+
+### 5.5 接受率受什么影响
+
+1. **采样温度**（你现在 `--temp 1.0`，如果任务允许低温，接受率会升）
+2. **量化一致性**（drafter 与 target 的数值一致性）
+3. **draft 宽度与文本可预测性**
+
+**第 1 条值得测**：`--temp 1.0` 是模型推荐值，但如果你的实际用途允许 `temp 0.6` 或更低，接受率会显著上升。这不是「投机调参」，是「场景选择」。
+
+**注意**：如果试了 §2.1 的无损采样，温度的影响可能变小（无损采样在任意温度下都成立）。
+
+### 5.6 一条重要的负面参照
+
+`ellis-x/Inkling2Mini-for-Inkling2Mini`（AI 自写引擎）花两个 session（s029 + s030）证明 **batch=1 的 DSpark 投机不划算**：
+
+**L 行验证成本**（编译图，真实权重）：
+
+| L | s029 | s030 优化后 |
+|---|---|---|
+| 1 | 15.8 ms | 15.1 ms |
+| 2 | 29.7 ms | 23.3 ms |
+| 4 | 36.3 ms | 32.2 ms |
+| 8 | 49.4 ms | 43.5 ms |
+
+**每行边际成本约 5.6 ms**，来自「47 次访问 × 每行一次融合 attention 调用」—— L=4 时约 188 次融合调用。
+
+**接受率实测**（64 token 探针）：
+
+| block size | 平均接受 | 接受率 |
+|---|---|---|
+| 2 | 0.852 | 0.853 |
+| 4 | 1.760 | 0.439 |
+| 8 | 2.469 | 0.201 |
+
+**算术**：
+
+- bs=4：2.760 token/轮 ÷ (32+12+5) ms = **56 tok/s** —— 与扁平引擎 57.5 打平
+- bs=8：3.469 ÷ 55.5 ms = 62 tok/s（零 commit），加 10–20 ms commit → **50 tok/s，低于打平线**
+
+**结论原文**：「Recorded: speculation with this drafter does not pay on this engine.」gap 是**结构性**的（L 行验证 vs 1 行 + 草稿的成本比），不是接线 bug。
+
+**为什么和你相反**：那是 **CPU-dispatch-bound 的 Apple M5**（17.4 ms/步的 CPU enqueue 是瓶颈），你是 **GPU-launch-bound**。
+
+**这正说明：投机收益取决于「验证多行 vs 生成一行」的成本比，硬件相关。**
+
+**精度：L=4 只有 85.4% 位相同**
+
+`dev/exact_lrows.py` 测了 125 个块 × 4 行 = 500 个位置：
+
+- argmax 一致率 **427/500 = 85.4%**（块 0–24 是 99.0%，块 75–124 降到 71–84%）
+- logit 最大绝对差 17.45（块 0 只有 0.7，块 120 约 16）
+
+原因不是 attention（每行结构与 L=1 相同），而是**其余所有 M=4 的 matmul**（q/k/v/o/gate/sink/rel 投影、heads-prepare、MoE gate_up/down、lm_head、conv 状态更新）都带 bf16 低位差异，经过 48 次层访问累积。
+
+> 没有便宜的办法让 L=4 位相同于 L=1 链；唯一位相同的设计就是 4 次顺序 L=1 步（即默认循环）。
 
 ---
 
-## 5. 量化质量（可与上面并行）
+## 6. 量化质量
 
-`Chromadera/nib` 的三档 NVFP4，**同一张卡**实测：
+### 6.1 nib 的三档 NVFP4（同卡实测）
 
-| 档位 | NVFP4 层 | 大小 | Mean KLD | Top-1 一致 | PPL |
+WikiText-2，`40 × 512`，10,200 scored tokens，对比 `ggml-org` `Q8_0` 参考 logits：
+
+| 档位 | NVFP4 / Q8_0 MoE | 磁盘大小 | Mean KLD | Top-1 一致 | PPL |
 |---|---|---|---|---|---|
-| **NVFP4-Mixed** | L0-19 | 16.42 GiB | **0.0033** | 97.46% | 6.7727 |
-| **NVFP4-23** | L0-22 | 14.99 GiB | 0.00483 | 97.10% | 6.7758 |
-| **NVFP4-All** | L0-23 | 14.52 GiB | 0.00529 | 96.98% | 6.7791 |
-| ggml-org Q8_0（参照） | 全 8-bit | 25.91 GiB | 0.0030 | 97.6% | 6.7754 |
-| **unsloth UD-Q4_K_XL（你在用）** | 动态 4-bit | 16.42 GiB | **0.0107** | 98.0% | — |
+| **NVFP4-Mixed** | `L0–19` / `L20–23` | 17.63 GB（16.42 GiB） | **0.0033**（3-way: 0.00347） | **97.46%** | 6.7696（nib: 6.7727） |
+| **NVFP4-23** | `L0–22` / `L23` | 16.10 GB（14.99 GiB） | **0.00483** | **97.10%** | 6.7758 |
+| **NVFP4-All** | `L0–23` / 无 | 15.59 GB（14.52 GiB） | **0.00529** | **96.98%** | 6.7791 |
+| `ggml-org` `IQ4_NL` | standard 4-bit | 17.63 GB（16.42 GiB） | 0.0095 | 95.5% | — |
+| **`unsloth` `UD-Q4_K_XL`（你在用）** | dynamic 4-bit | 17.63 GB（16.42 GiB） | **0.0107** | 98.0% | — |
+| `ggml-org` `Q8_0`（ref） | all 8-bit | 27.82 GB（25.91 GiB） | 0.0030 | 97.6% | 6.7754 |
 
 **nib 的量化质量比你在用的好 3 倍**（0.0033 vs 0.0107）。
 
-关键发现：
+### 6.2 关键发现：L23 几乎无损
 
-> 量化 `L20–22` 加 `+0.00136` Mean KLD；**量化 `L23` 只加 `+0.00046`**
+> Linear layer slope: Quantizing `L20–22` adds `+0.00136` Mean KLD (`+0.00095` KLD/GiB); quantizing `L23` adds only **`+0.00046`** Mean KLD (`+0.00097` KLD/GiB), making `NVFP4-All` an easy win on 16 GB cards (`3–4×` more context and working Vision).
 
-**最后一层几乎无损。** 纯数据改动，可能直接提升投机接受率（草稿与目标的数值一致性）。
+**最后一层（L23）量化几乎无损。** 而你笔记 §J3 说「LM head 裁剪失败（n_vocab 校验）」，但**这里说的是 L23 这一层**，不是 LM head。
 
----
+### 6.3 完整 KLD 分布
 
-## 6. 三份社区方案对比（背景资料）
+- **`NVFP4-Mixed`**（本地 XTX / 3-way 对照）：Mean `0.003289 ± 0.000086`（`0.003470 ± 0.000166` 3-way）· Median `0.001262`（`0.001255`）· p95 `0.012395`（`0.012520`）· p99 `0.032347`（`0.032821`）· Log-PPL Corr **`99.86%`** · RMS Δp `1.416%`（`1.521%`）
+- **`NVFP4-23`**（`-1.43 GiB` vs Mixed）：Mean `0.004832 ± 0.000159` · Median `0.001933` · p90 `0.010844` · p95 `0.018106` · p99 `0.043524` · Log-PPL Corr **`99.84%`** · ΔPPL `+0.0097 ± 0.0095` · RMS Δp `1.757%`
+- **`NVFP4-All`**（`-1.90 GiB` vs Mixed）：Mean `0.005289 ± 0.000161` · Median `0.002264` · p90 `0.011927` · p95 `0.019255` · p99 `0.046761` · Log-PPL Corr **`99.83%`** · ΔPPL `+0.0131 ± 0.0098` · RMS Δp `1.803%`
 
-| | AMD Makdok（你的基座） | Intel Danmoreng | 3090 lulakien |
-|---|---|---|---|
-| 运行时 | llama.cpp b12568 | vLLM 0.33 + SYCL | vLLM 官方镜像 |
-| 硬件 | RX 7900 XTX 24GB | Arc Pro B70 32GB 180W | RTX 3090 ×1/×2 |
-| 权重 | GGUF Q4_K_M | EXL3 4-bit | **官方 NVFP4 原样** |
-| decode（代码场景） | 110–111 | 165.9 @4K | 242 / 313 |
-| 改法 | 改 C++/HIP 源码 | 编译 .so + patch | Python 只读挂载 |
-| commit 数 | 8 | 40+ | ~20 |
+**注意**：`BF16`（52.2 GB）是 Thinking Machines 原生 `NVFP4 (L0..19) + MXFP8 (L20..23)` 的上采样，`Q8_0` 相对它是 0.0030 KLD。跨仓库数字仅作参考（`ggml-org` 对 `BF16` 测；这个 pack 和 Unsloth 对 8-bit 参考测；Unsloth 在独立 held-out 集上评）。
 
-**三家独立收敛的结论**：
+### 6.4 移植路径
 
-1. **相对位置偏置是头号瓶颈** —— AMD 用 far mode（偏置塞进 MMA kernel），3090 用 FAR_ATTN（跳过 1024 之外的 block），Intel 用 SLM 共享 attention
-2. **launch 开销** —— AMD 8100→1215，3090 把 `moe_align` 从 15 kernel × 48 访问压成 1 个，Intel 关掉 vLLM CUDA graph 自己做
-3. **投机宽度必须随 batch 收缩** —— 3090 的 `SPEC_SCHED`：8 流时固定 k=7 反而输给不投机（429 vs 545）
-4. **都被迫做 graph 捕获**
+纯数据改动。你用的是 `Inkling-2-Mini-UD-Q4_K_XL-mainline.gguf`（专家实际 NVFP4），nib 的 `NVFP4-Mixed` 是 **L0-19 NVFP4 + L20-23 Q8_0**。
 
-**一条重要的负面参照**：`ellis-x/Inkling2Mini-for-Inkling2Mini`（AI 自写引擎）花两个 session 证明
-**batch=1 的 DSpark 投机不划算**：L=4 验证 32 ms vs 两次 L=1 步 31.6 ms，最好情况只是打平。
+**这可能直接提升投机接受率**（草稿与目标的数值一致性）。
 
-**但那是 CPU-dispatch-bound 的 Apple M5**，你是 GPU-launch-bound，结论相反。这正说明：
-**投机收益取决于「验证多行 vs 生成一行」的成本比，硬件相关。**
+### 6.5 其他量化参照
+
+**nib 的 GSQ-RCO（ISTA-DASLab）**：`IQ3_S`、`IQ3_XXS`、`Q2_K_XL`、`IQ2_S`，8.36–10.64 GiB 文件，8.36–10.49 GiB 权重在 VRAM。用于 16 GB 卡。
+
+**你的 `NOTES-local.md` §E：不对称 KV 量化**（2026-11-26 合并后已支持，未实测）。
 
 ---
 
-## 7. 行动清单
+## 7. 已封方向（不要重试）
 
-```bash
-# ── 第 0 步：加一个参数（10 分钟）──────────────────
---spec-draft-sampling probabilistic
-# 确认 p_min = 0（默认）
-# 验收：temp 1.0 下接受率 vs 66.2%
+### 7.1 实测否决清单
 
-# ── 第 1 步：五种 ngram（半天）─────────────────────
-# 用代码场景，逐个测
---spec-type ngram-mod     # 优先：n_min=48，为代码设计
---spec-type ngram-map-k4v
---spec-type ngram-cache
-# 验收：哪个 > 136.39
+来自 `NOTES-local.md` §J9、「What did not help」、§J3、§J5、§J6、§J7：
 
-# ── 第 2 步：p_split 语义（1 小时，读代码）──────────
-# common.h:348  p_split = 0.1f
-# 验收：搞清控制什么
+| 方向 | 结果 | 出处 |
+|---|---|---|
+| KV q4_0 双端 @65536 | 81.12 vs 84.50 tok/s —— **读更少反而慢** | §"What did not help" |
+| `INKLING2_FAR_MIN=1`（单 token 用 banded attention） | 31.17 vs 92.70 tok/s —— 破坏 graph reuse | 同上 |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 80.24 vs 88.28 tok/s —— graphs 值 9% | 同上 |
+| 关闭任一融合 bit | −10% ~ −24%，**无冗余** | §1.5 |
+| 专家连续布局 / rpw / F16 替 int8 | 无效 | §J9 |
+| `--moe-cache-mib` / `-ncmoe` | **−71% ~ −72%**（eGPU PCIe） | §J5 |
+| 混合投机（dspark+ngram） | 117.8 < 131.1 | §J4 |
+| MoE tile 开关 | 默认全优（96 token 正好在 26.1 TFLOPS 甜点） | §J4 / §3.12 |
+| LM head 裁剪 | `n_vocab` 一致性校验失败，且上限只有 492 MB = **8%** | §J3 |
+| `--reasoning-budget` | Inkling 2 无 `<think>` 标签，**完全无效** | §J6 |
+| 全量合并 `hun/inkling-port` | prefill +7%，**decode −15%** | §J7 |
+| Vulkan 后端 | decode +4%，**prefill −43%** | §"Upstream state" |
+| LoopCD（对比解码） | **慢 5%**，是质量优化不是速度优化 | §7.2 |
+| in-place dequantization | 受控 A/B 后**慢 6-15%**，已默认关闭 | §1.12 |
+| 48 queries per tile / occupancy 2 | 都更慢 | §1.11 |
+| Full-attention BLOCK_M=64 | 0.84x | 3090 的否决记录 |
+| tail pipeline 3 段 | -2% | 同上 |
+| DSpark k=4 单流 | 227 vs 245 tok/s（k=7） | 同上 |
+| `KV_MARGIN_MB=256` | 能启动但长 prefill OOM | 同上 |
+| `MAXSEQS=2` for 262K profile | 更多 KV 但 torch cap 更低，warm-up 时 OOM | 同上 |
+| Prefill attention tile sweep for far path | 全更慢或超 99 KB 共享内存限制 | 同上 |
+| `--max-num-batched-tokens 4096` at TP2 | 262K 时启动 KV 检查失败 | 同上 |
+| `draft_lm_head_quantization` | vLLM 只允许 DeepSeek drafter | 同上 |
+| `expandable_segments` | 单卡 fit 的碎片更糟 | 同上 |
+| Sequence-parallel prefill path | 需要 NVLink symmetric memory | 同上 |
 
-# ── 第 3 步：mix_rows 的 n_q/n_states（半天）───────
-# 在 ggml_cuda_ink2_match_mix 打印实际值
-# 验收：确认验证批是否掉出融合
+### 7.2 LoopCD 详解
 
-# ── 第 4 步：wo_ud 字节数（1 小时）─────────────────
-# tracer 里看 MUL_MAT bf16 实际字节
-# 验收：是否接近 680 MB/step
+`lmvdz/inkling-loopcd-hillclimb`：
 
-# ── 第 5 步：量化对比（半天）───────────────────────
-# NVFP4-Mixed (L0-19 NVFP4 + L20-23 Q8_0) vs 现在的 UD-Q4_K_XL
-# 验收：KLD 是否从 0.0107 降到 0.0033，接受率是否上升
+> **LoopCD** | Contrastive decoding across passes: subtracts pass 1 from the final pass ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185))
+
+**这是质量优化，不是速度优化。** 原理：模型有 R 次循环（你的模型是 48 次层访问），LoopCD 用第 1 遍的输出做对比，修正最后一遍。
+
+README 自己的数据：
+
+> With LoopCD guidance on, v12 runs at **514.1** tok/s（vs v12 无 LoopCD 的 540.9）
+
+**开 LoopCD 反而慢 5%。**
+
+**结论：不适用「超高速 decode」目标。** 但如果将来要做质量调优，这是个方向。
+
+### 7.3 `--moe-cache-mib` 是灾难（详细）
+
+`NOTES-local.md` §J5：
+
+```
+projected to use 17267 MiB vs. 24397 MiB free   → 余量 7130 MiB（29%）
 ```
 
-**第 0 步最便宜，先做。**
+| 配置 | decode |
+|---|---|
+| **全驻留（默认）** | **88.0 tok/s** |
+| `-ncmoe 4 --moe-cache-mib 4096` | 25.6（**−71%**） |
+| `-ncmoe 8 --moe-cache-mib auto` | 24.4（**−72%**） |
+
+**原因**：全驻留走 VRAM（500 GB/s），一旦专家在 CPU 就要过 PCIe（~20 GB/s），而我们是 **eGPU**，PCIe 更差。
+
+这解释了和 `ops864`（RTX 3070 8 GB，15→28 tok/s）的根本差异：**他是显存不够被迫用 cache，我们显存够，全驻留本来就是最优。**
+
+7 GB 余量应该留给 **KV cache（更大的 `-c`）**，不是专家缓存。
+
+### 7.4 `ops864` 的三个 patch 对 Inkling 2 的适用性
+
+来源：`ops864/inkling2-mini-8gb`（RTX 3070 8 GB，15.1 → 28–36 tok/s）。三个 patch 均未合入上游。
+
+| patch | 内容 | 对我们 |
+|---|---|---|
+| `0001` scheduler：循环层 host 权重按 split 复制 | `-ub≥32` 时 compute buffer 涨 3 GB | 24 GB 有富余，**影响小** |
+| `0002` MoE cache：循环专家只存一次（上游 #32744，open） | 缓存按「层+pass」作 key，存 3 份 | 我们全驻留不开 cache，**不适用** |
+| `0003` reasoning budget：每次回复一个预算（上游 #32836） | 每次新 `<think>` 重置预算 | **前提错误，不适用** |
+
+**0003 的真相**：Inkling 2 **不用 `<think>` 标签**，它的思考由 chat template 的 `reasoning_effort` 参数控制（0.0–0.99）。
+
+实测：`reasoning_effort: none` → 438 token **自然结束**；`high` → 512 撞上限。
+
+所以 `--reasoning-budget` 对它**完全无效**（没有标签可匹配），正确旋钮是 `reasoning_effort`。
+
+我实现过 `INKLING2_REASONING_ONCE`（对 `<think>` 类模型是真修 bug），**已按要求回滚**。
+
+### 7.5 上游状态（写作时）
+
+`NOTES-local.md` §"Upstream state at the time of writing"：
+
+- `Makdok/llama.cpp-inkling2-amd`，分支 `inkling2-amd`：最后推送 2026-11-24，没有超出这里的提交
+- `ggml-org/llama.cpp`：合并了 Inkling 2 fusions（`0e4e925e8`，2026-11-26）、converter 的 NVFP4 pass-through（`4c7344447`）、Inkling 的 DFlash2（`55d482814`）。fusions 是这个分支有的同一套 `GGML_CUDA_INK2_*`；NVFP4 那个是 converter-only，这个模型已经是 NVFP4
+- `vengeful180-dot/llama.cpp`，分支 `inkling2-vulkan`：7900 XT 上 Vulkan 后端 108.9 tok/s。这里同模型实测：pp512 1904 vs HIP 3343 tok/s，tg64 89.57 vs 86.00。Vulkan 路径 decode 赢 4% 但 prefill 输 43%；它的 DSpark drafter 跑 38-48 tok/s，比普通解码还慢
+
+### 7.6 仓库调查：没有可用的「换算法」捷径
+
+`NOTES-local.md` §J7：
+
+| 候选 | 能用吗 | 速度收益 |
+|---|---|---|
+| 上游 #33062 nvfp4 pass-through | 能 | **0**（是转换工具，+159/−20，无性能数字；价值在保真：官方权重本就是 NVFP4 原生） |
+| `ericflo/inkling-2-mini-loom`（AMD Loom，3–6× 于 llama.cpp） | **不能**（Linux + `/dev/kfd` only） | 拿不到 |
+| `hun/inkling-port`（Strata HIP + 专家池） | 已验证：搬到我们树后 **prefill +7%、decode −15%** | **负**，不做全量合并 |
+| `ops864` 三个 patch | 见 §7.4 | 对我们 ~0 |
+
+### 7.7 其他仓库快速排除
+
+| 仓库 | 结论 |
+|---|---|
+| `lmvdz/inkling-loopcd-hillclimb` | Blackwell/NVIDIA，LoopCD 是质量优化（慢 5%）。**GaaD 值得关注**（§3.5） |
+| `ruambo/Strata-gfx906` | gfx906/MI50 老卡（v0.2.23 / engine 0.1.70，ROCm 7.14），42-48 tok/s。不适用 |
+| `li0xffff7/ninfer-inkling2-kvmem-5070` | RTX 5070 12GB + 512K KVMem + n-gram。N 卡，不适用 |
+| `pegainfer-project/kern-inkling-2mini` | SM120 kernel 库（inkling2_loop + DSpark）。N 卡，不适用 |
+| `zapabob/inkling2-cuda-engine` | sm_120a Blackwell（.strata v1.1）。不适用 |
+| `spk-c/ninfer-all-rtx4090` | SM89。不适用 |
+| `synchopate/llama-modchip` | 1447★ 但是 **CPU 推理**（"Zero-GPU"，AVX-512 Fusion & RouteCrack 2.0）。路线不同 |
+| `turbo-tan/tqllm` | 160★，CUDA/Metal，TurboQuant，exact speculative decoding。**无 ROCm** |
+| `benmaster82/Pithos` | Liquid AI LFM2/LFM2.5，不是 Inkling |
+| `marfrit/arcint` | Intel Arc Pro B70/B60。不适用 |
+| `Avyukth/inkling2-mini-3090-turbo` | 基于 lulakien 配方（`@ 75761b0e`），`wo_ud` 量化数据有用（§3.3） |
+| `TheInfamousJrod/inkling2-sm86-lossless-tuning` | 4×3090 NVLink，`VLLM_MARKOV_FUSED=1`（2.93×）有用（§3.10） |
+| `lmvdz/inkling-loopcd-hillclimb` | 见 §7.2 |
+
+**唯一还有实质价值的是 nib**（§4）和 GaaD 思路（§3.5）。
 
 ---
 
-## 8. 参考
+## 8. 外部方案全景
 
-**本仓库**
-- `NOTES-local.md`（105 KB，全部实测记录）
-- `common/common.h:344-371` — `common_params_speculative_draft` 全部参数
-- `common/speculative.cpp` — 投机实现
-- `src/models/inkling2.cpp` — 计算图（1089 行）
-- `ggml/src/ggml-cuda/ggml-cuda.cu` — 融合匹配框架
-- `ggml/src/ggml-cuda/inkling2-fused.cu` — 融合 kernel（3106 行）
-- `ggml/src/ggml-cuda/cpy.cu` — 转置 kernel
+### 8.1 检索方法与结果
 
-**外部**
-- `Chromadera/nib` — 同卡 186.8 tok/s，最直接参照
-- `Avyukth/inkling2-mini-3090-turbo` — `wo_ud` 量化数据
-- `TheInfamousJrod/inkling2-sm86-lossless-tuning` — Markov 融合 2.93×
-- `Danmoreng/intel-b70-inkling2-mini-vllm` — 无损投机 + n-gram 第二路径
-- `lulakien/inkling2-mini-3090-recipe` — 最完整的工程方法论
-- `ellis-x/Inkling2Mini-for-Inkling2Mini` — 负面参照（投机不划算的量化证明）
+检索时间：2026-12-01。GitHub Search API（关键词 `inkling2` / `inkling-2-mini` / `inkling 2 mini`），按更新时间排序。
+
+| 关键词 | 命中总数 |
+|---|---|
+| `inkling2` | 114 |
+| `inkling-2-mini` | 471 |
+| `inkling 2 mini` | 465 |
+
+去重后约 100+ 相关仓库，逐个看了描述和 README。
+
+### 8.2 可移植性矩阵
+
+| 方案 | 硬件 | decode | 可移植性 | 价值 |
+|---|---|---|---|---|
+| **nib** 的 lossless DSpark + shortlist head | 同卡 | **186.8** | ⭐⭐⭐ 算法可移植 | **最高** |
+| **nib** 的 Quest 稀疏注意力 | 同卡 | 长上下文 152.4 | ⭐⭐ 需重写 kernel | 高（深上下文） |
+| **nib** 的 NVFP4 分层量化 | 同卡 | 同等 | ⭐⭐⭐ 纯数据 | 中（质量） |
+| **nib** 的 SoA 重排 / 零 spill | 同卡 | — | ⭐⭐ 思路可借鉴 | 中（基础 kernel） |
+| **3090-turbo** 的 `wo_ud` 量化 | N 卡 | +1.10 ms/step | ⭐⭐⭐ 思路可搬 | 中 |
+| **sm86-lossless** 的 `VLLM_MARKOV_FUSED` | N 卡 | 2.93× | ⭐⭐ 需重写 | 中 |
+| **GaaD**（grammar 作 draft） | 任意 | — | ⭐⭐ 要改代码 | 中（空白点） |
+| **rdna4-amd-infer** | RDNA4 16GB | 221 | ⭐ 不适用 | 低 |
+| **loom-rx7900xtx** | 同卡 | 217@2k | ⭐ 需 Linux | 低 |
+| **llama-modchip** | CPU | — | ⭐ 路线不同 | 低 |
+
+**一句话**：nib 证明了这张卡能跑 186.8，你的 136.39 有 **37% 的空间**，主要差在**投机解码的实现质量**和**基础 kernel 效率**。
+
+### 8.3 nib 的完整配置与验证
+
+**测试条件**（BetterBench `0.6.1`，corpus `v1.0`，`--greedy`，cold nonce prefix cache）：
+
+```
+--slots 8 -c 262848 --kv-type q8_0 --sparse-pages 224
+```
+
+lossless DSpark MTP + Vision 加载，**23.08 GiB 总 app VRAM**。
+
+**gbench 验证**（`google-deepmind/gbench` `v0.5.0.post1`，8h 12m 连续 soak）：
+
+- 2,289 requests
+- 30.97M prompt tokens
+- 2.80M completion tokens
+- **0 HTTP/engine errors，0 empty replies**
+- 21.50 GiB 启动 → 22.45 GiB 高分辨率多模态峰值 VRAM
+
+**多 GPU 实机汇总**：
+
+| GPU | Arch / VRAM | 量化 & 配置 | 非 MTP `tg128` | BetterBench 单流 | 峰值合计 | prefill |
+|---|---|---|---|---|---|---|
+| **RX 7900 XTX** | `gfx1100` · 24 GB | `NVFP4-Mixed` · `s8 -c 262848 q8_0` + MTP | `~141 → 134` | **`186.8`** | **`268.0`**（`c=8`） | `4,235 → 3,390`（`261K`） |
+| **RX 7900 XT** | `gfx1100` · 20 GB | **`NVFP4-23`** · `s8 -c 262848 q4_1` + MTP | `124.5 → 116.3`（`256K`） | **`163.2`** | **`206.4`**（`c=8`） | `4,577 → 3,215`（`204K`） |
+| **RX 9070 XT** | `gfx1201` · 16 GB | **`GSQ-RCO`**（`IQ2_S`–`IQ3_S`）· `s1` `106K–262K` **`q8_0`** + DSpark/DFlash 2 | `95.3–97.7` | **`134.6–140.5`** | — | **`5,290 → 4,351–4,829`**（FP8） |
+| **RX 9070 XT** | `gfx1201` · 16 GB | **`NVFP4-All`** · `s1 -c 73728` / `s4 -c 49152 q4_0` | `95.5 → 93.4`（`72.7K`） | **`98.0`**（无 MTP） | **`163.8`**（`c=4`） | **`5,981 → 5,781`** |
+| **RX 7800 XT** | `gfx1101` · 16 GB | **`NVFP4-All`** · `s1 -c 69632` / `s8 -c 12288` | `97.9 → 93.1` | **`97.9`** | **`174.8`**（`c=8`） | `3,251 → 2,452` |
+| **RX 9060 XT** | `gfx1200` · 16 GB | **`NVFP4-All`** · `s1 -c 73728` / `s4 -c 49152 q4_0` | `55.8 → 53.7` | **`56.1`** | **`93.9`**（`c=4`） | `2,852 → 2,243` |
+
+**并发扫描**（`--slots 8`，`32k/slot` 并发 · `262k` 单跑）：
+
+| 并发 | 完成 | 合计（tok/s） | 单流中位（tok/s） | TTFT p50（ms） | 执行路径 |
+|--:|--:|--:|--:|--:|---|
+| `c = 1` | 32/32 | **172.7** | **185.8** | **71.6** | 单跑快路径：静态 HIP Graph + DSpark MTP（最多 262k ctx） |
+| `c = 2` | 32/32 | **168.5** | **87.1** | **87.1** | 2-slot 静态 HIP Graph（1× weight stream） |
+| `c = 4` | 32/32 | **223.9** | **58.4** | **104.7** | 4-slot 静态 HIP Graph（1× weight stream） |
+| `c = 8` | 32/32 | **268.0** | **36.0** | **138.2** | 8-slot 静态 HIP Graph（1× weight stream） |
+
+**nib 的架构清单**（供参考）：
+
+- **自定义 RDNA3/RDNA4 HIP kernel**：手写 Wave32（`v_dot4_i32_i8`、`v_dot2_f32_f16`），原生 RDNA3 256-bit / RDNA4 128-bit FP16 WMMA prefill（`--ubatch 1024`），pipelined `TM=32/64/128` FP16 IQ MoE + bit-exact packed FP16 IQ dequant，8-warp `<128,128,4,2>` dense Q8 WMMA，RDNA4 原生 FP8 WMMA prefill（`--fp8-prefill --ubatch 1024`），融合 RMSNorm+QKV，融合 MoE gate/up/down，零额外 scratch 的 split-K FlashAttention（带 relative bias 和 sinks），arch-native L0/L1 cache coherence
+- **WGP 感知共驻留守卫**：跨 48/42/35/32/30/16-WGP GPU 安全
+- **零 spill 验证**：`scripts/spill_audit.sh`
+- **16 字节对齐 GPU SoA 重排**
+- **Full-Graph 静态 HIP Graph**
+- **Multi-Slot 连续批处理**（`--slots 1..8`）
+- **262k Centroid-Damped Quest + SWA**
+- **Lossless DSpark & DFlash 2 MTP**（任意温度）
+- **原生 Vision Encoder**（别名单 arena 工作区）
+- **16–20 GB tight-VRAM 感知**
+- **内置 OpenAI 兼容 HTTP server + Web UI**
+
+**nib 的 drafter 详情**：
+
+- `--mtp models/mtp.safetensors`：3 层 **DSpark** drafter，带 32,834-token shortlist head，`~687 MiB` VRAM
+- `--mtp models/dflash2`：5 层 **DFlash 2** 并行 block drafter，带 dynamic 2-tap convolutions、bidirectional SWA-2048、Candidate Path Selector，`~549 MiB` VRAM
+- 从 safetensors header 自动检测格式
+- 两者都用 adaptive confidence-threshold drafting（1–7 draft tokens/round）、精确 target 验证 + 回滚、**任意温度下的无损拒绝采样**
 
 ---
 
-*整理日期：2026-12-01。合并自四轮调研。代码位置基于 `inkling2-amd` 分支当时快照。*
+## 9. 三份社区方案深度对比
+
+> 三个独立仓库，同一个模型（Thinking Machines Inkling 2 Mini，26.4B MoE，128 专家取 8，24 层存储但 6–17 层跑三遍 = **48 次 layer application**），三条完全不同的工程路线。
+>
+> **三家硬件、功耗、量化格式、测量口径都不同，横向数字不能直接比大小**，详见 §9.6。
+
+### 9.1 三个仓库
+
+| 仓库 | 地址 | 一句话定位 |
+|---|---|---|
+| **AMD / llama.cpp**（你的基座） | https://github.com/Makdok/llama.cpp-inkling2-amd | 把 llama.cpp 在 RDNA3 上的 kernel 与计算图重写一遍 |
+| **Intel / vLLM + SYCL** | https://github.com/Danmoreng/intel-b70-inkling2-mini-vllm | 在 vLLM 上叠三层改造（框架层 + Python patch + SYCL kernel），冲 200 tok/s |
+| **NVIDIA / 3090 配方** | https://github.com/lulakien/inkling2-mini-3090-recipe | Python 只读挂载覆盖官方镜像，官方权重原样跑，配完整测试套件 |
+
+三者均非上游项目，都是社区实验性分支/配方，各自只在一两张卡上验证过。
+
+### 9.2 AMD — Makdok/llama.cpp-inkling2-amd
+
+**基座**：Unsloth 的 llama.cpp 发布版 `b12568-mix-8eebad4`（上游 b12568 + Unsloth 为 Inkling 2 合并的 PR）。不是上游 llama.cpp。
+
+**规模**：分支只有 **8 个 commit**，几乎全是 kernel 工作：
+
+```
+255dc78  ggml : far mode of FLASH_ATTN_EXT_BANDED on the HIP WMMA kernel
+4c4f621  llama : Inkling 2 attention through the far banded op, device-built masks
+4508a9b  ggml-cuda : fused kernels for the small-op patterns of Inkling 2
+250ca7f  speculative : cheaper DSpark drafting for Inkling 2
+73e0d6b  llama, server : several Inkling 2 conversations at once (llama-server slots)
+5da3964  ggml-backend : staged input uploads on ROCm, no GPU wait before a CPU split
+5ca79e3  ggml-alloc : headroom on device compute buffers
+f105a11  server : optional prompt-cache save when a slot would lose a long tail
+```
+
+**核心问题诊断**（README 自己写的两条）：
+
+1. **相对位置偏置打废了 flash-attention**。Inkling 2 给每个 head 的 attention logits 加了一个相对位置偏置，Unsloth 发布版把它实现成 dense per-head mask，这直接把 WMMA flash-attention kernel 踢出可用范围 —— 32k 深度下读 2048 token 只有 **500 tok/s**。
+2. **解码被 kernel launch 绑死**。每生成一个 token 约 **8100 次**小 kernel launch，深度 0 时只有 **46.8 tok/s**。
+
+**解法**：
+
+- **far mode**：把相对偏置放进常规 MMA/WMMA flash-attention kernel 内部求值（`FLASH_ATTN_EXT_BANDED` 的 "far" 模式），而不是在外面套 mask。配套做了：滑窗缓存按旋转环读、完全被 mask 的 K/V block 直接跳过、位置连续缓存的 causal mask 在 kernel 内算（不要 mask 张量）、q8_0 K/V 走 F16 副本、24 个 query head 对 8 个 KV head 用 3 head 一 tile（而非 4 带一个 padding 列）、branchless NVFP4 scale decode
+- **融合**：8100 → 约 **1215 次** launch/token。K 和 V 卷积、三个 loop gate 各一次 launch；router 的 top-k 与权重归一化合成一个 kernel
+- **量化**：GGUF Q4_K_M（社区量化），KV 默认 F16，长上下文降到 `-ctk q8_0 -ctv q4_0`
+- **DSpark drafter**：固定 `--spec-draft-n-max 3`，实测 3 在短上下文最优、长 prompt 后和 2 差不多
+- **多槽**：`-np N`，3 个以上 slot 生成时不再草稿（`INKLING2_SPEC_MULTI_NMAX` 默认 `0,3`）
+
+**实测（RX 7900 XTX 24GB，gfx1100）**：
+
+| 场景 | prompt 读取 | 生成 | VRAM 峰值 |
+|---|---|---|---|
+| ctx 65536，drafter，52,804 token prompt | 3048–3050 tok/s | 110–111 tok/s | 19.05 + 0.25 GB |
+| ctx 131072，q8_0 KV，同上 prompt | 2886–2901 tok/s | 114–117 tok/s | 19.58 + 0.25 GB |
+| ctx 262144，q8_0 K + q4_0 V，249,584 token | 1195 tok/s | 70 tok/s | 20.28 + 0.23 GB |
+| 4 会话并发（约 10k token 各） | — | 171–179 tok/s 合计 | 19.44 + 0.19 GB |
+
+对比 Unsloth 发布版（ctx 32768，无 drafter）：读取 829 → 2998–3154 tok/s（**3.6–3.8x**），生成 42 → 92 tok/s（**2.2x**）。
+
+**限制**：GPU 代码路径只在 RDNA3.0（gfx1100–1103）上启用，其他卡跑原版 kernel。只在 gfx1100 上构建和测过。Linux 未测试（作者在 Windows + HIP SDK 7.2 上测的）。
+
+### 9.3 Intel — Danmoreng/intel-b70-inkling2-mini-vllm
+
+**基座**：vLLM 0.33.0 + PyTorch 2.15.0+xpu，原生 SYCL kernel。可选 vLLM 0.34。
+
+**规模**：**40+ 个 commit，分三层**：
+
+```
+框架层   M5A/M5B: SLM 共享 FP8 KV tile（PagedXmx）、精确 FP16 draft_global_xmx
+         ee5804c: 最多 4 个请求跨 XMX decode 与 adaptive DSpark 批处理
+         c6d834a: Arc B70 上的 FP8 paged 验证加速
+kernel层 M3D:     原生 SYCL 12-bit 直方图 dspark_topk256
+         c9ed999: 四到八行的 EXL3 验证加速
+         9e63585: DSpark 稠密层的 group-32 INT8 XMX DPAS
+         1724665: 把 DSpark Markov RNN / Top-K / Gumbel-Max 融进 SYCL
+         f85e062: o_proj 与 QKV 用流式 ESIMD XMX INT8 DPAS
+算法层   573ab09: 可选的 GPU n-gram profile（复制代码场景）
+         c6d834a: DSpark head 的可选请求级词表
+```
+
+**关键技术点**：
+
+- **量化**：EXL3 4-bit（trellis）专家 + BF16 稠密权重。与 GGUF 是完全不同的量化家族
+- **KV**：FP8 E4M3 共享池，`--kv-cache-memory-bytes 4311744512`
+- **Adaptive DSpark-7**：`INKLING2_DRAFT_MAX=7`，配 `INKLING2_ADAPTIVE_THRESHOLD=0.75` —— 置信度不到 0.75 就不猜满
+- **无损投机**：`draft_sample_method: "probabilistic"` + `rejection_sample_method: "block"`，Speculative Sampling 的无损版本，数学上保证输出分布与目标模型一致
+- **n-gram 投机第二路径**：`INKLING2_VLLM_NGRAM=1`，`prompt_lookup_min/max: 12`，直接在 prompt 里查 12-gram 匹配，不做神经草稿
+
+**⚠ 反直觉发现：Intel 把 vLLM 的招牌功能关掉了**
+
+`serve-vllm-exl3.sh` 里默认：
+
+```bash
+--enforce-eager                            # 关掉 vLLM 的 CUDA graph 捕获
+prefix_args=(--no-enable-prefix-caching)   # 默认关掉前缀缓存
+```
+
+只有设 `INKLING2_RING_PREFIX=1` 才换回 `--enable-prefix-caching --no-async-scheduling`，并打自己写的补丁 `vllm-single-slot-ring-prefix.patch`。
+
+这说明两件事：
+
+1. **"用 vLLM"不等于白拿性能**。vLLM 的 CUDA graph 和 paged prefix cache 在这个 MoE + 循环层模型上不合用，作者退回 eager 模式，自己用 `INKLING2_DECODE_GRAPH` + `SYCL_UR_USE_LEVEL_ZERO_V2` 做 graph 捕获
+2. **最终也做出了和 llama.cpp 同构的 ring buffer**（单槽 ring prefix）。这跟 AMD 的"滑窗缓存按旋转环读"是同一个设计，两个作者独立收敛
+
+**实测（Arc Pro B70 32GB，180W，除非注明）**：
+
+| 上下文 | Adaptive DSpark-7（T=0.6，1024 token） | 普通 decode（T=0.6，256 token） |
+|---|---|---|
+| 4K | 165.9 tok/s | 70.8（@2K） |
+| 8K | 161.1 | 69.2 |
+| 64K | 134.4 | 60.3 |
+| 128K | 122.1 | 53.1 |
+| 256K | 115.7 | 43.6 |
+
+prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–153 ms。
+
+**并发（180W，4K 代码评审负载，只在所有请求都在解码时计）**：
+
+| 活跃请求 | 29 Nov DSpark B7 合计 | 单请求 | 23 Nov 基线（DSpark B7） |
+|---|---|---|---|
+| 1 | 95.8 | 95.8 | 82.8 |
+| 2 | 115.0 | 57.5 | 94.6 |
+| 3 | 118.1 | 39.4 | 101.8 |
+| 4 | 116.6 | 29.1 | 106.3 |
+
+29 Nov 的优化让纯并发 DSpark decode 提升：1 请求 +15.7%（82.8 → 95.8）、2 请求 +21.6%、3 请求 +16.0%、4 请求 +9.7%。
+
+**关于 199.9 tok/s**：这是 **230W** 下、**expanding a synthetic zero matrix**（接受率接近 100%）的最好情况。真实编码负载在 180W 下是 165.9（4K）到 115.7（256K）。"更新 64 条 API 路由"这类真实 agent 负载是 166.7 tok/s。
+
+**限制**：硬编码 `/lab` 路径；`serve-vllm-exl3.sh` 里有个 `deadline=$(TZ=Europe/Berlin date -d 'today 22:44')`，超过当天 22:44 就拒绝启动 —— 作者实验机的时间片限制，本地复现要去掉。
+
+### 9.4 NVIDIA — lulakien/inkling2-mini-3090-recipe
+
+**基座**：官方 `vllm/vllm-openai:inkling-2-mini` 镜像（vLLM 0.1.dev25855+g7cb5dae22，PyTorch 2.14.0+cu130，Triton 3.8.0，Python 3.14）。官方镜像只支持 Hopper/Blackwell，这个仓库用只读挂载的 Python 文件覆盖让它跑在 sm_86 上。
+
+**规模**：约 **20 个 commit**，30 个文件只读挂载，**镜像内一个字节不改，不重编译**。
+
+**最独特的一点：官方 checkpoint 原样，不改盘上字节**
+
+| 部件 | checkpoint 里是什么 | 这个配方怎么服务 |
+|---|---|---|
+| MoE 专家 | NVFP4（4-bit，Thinking Machines 出厂状态） | 同样 NVFP4 字节，kernel 直接读，数学在 bf16 + fp32 累加（W4A16） |
+| attention qkv / LM head / Markov head / DSpark drafter 层 | bf16 | 默认加载时转 int8 逐通道（省显存带宽），`W8=` 恢复 bf16 |
+| 其他（wo_ud、short conv、loop mixing、norm、embedding） | bf16 | bf16 |
+| 激活 | — | bf16，fp32 累加 |
+| KV 缓存 | — | 默认 bf16；FP8 E4M3 只用于单卡 262k 和双卡 1m |
+
+质量门（1140 题 MMLU，57 科目 × 20，letter logits）：**911/1140 = 79.9%**，int8 层保持 bf16 是 908，模型卡报 79.47%。
+
+**sm_86 移植的关键坑：三个 kernel 静默失败**
+
+`_moe_C` 的 align kernel 是 sm_100 专用，在 Ampere 上**不报错**，错误码 209 留在 cudart 里，routing table 没写 → MoE 输出是垃圾，然后下一个 torch 算子背锅。作者写了逐算子检查 `cudaGetLastError` 的调试工具才抓到，一共三个（moe_align、fused embedding、conv_mix）。
+
+**性能手段**（每步 20 ms → 14.0 ms，TP2）：
+
+| 手段 | 效果 |
+|---|---|
+| `moe_align` 合成一个 Triton kernel | 原来 15 个 kernel × 48 次访问 ≈ 2 ms/token |
+| host-memory all-reduce / all-gather | GeForce 无 P2P，NCCL 本来就走主机；自写 kernel 走 mapped pinned host memory，256KB 内 12 μs vs NCCL 31 μs，**位相同**，每步约 100 次 |
+| split-K skinny GEMM | loop controller 的 bmm 和动态 sconv taps 在 2–16 行时 cuBLAS 选 6-CTA kernel（28/13 μs → 6/4 μs） |
+| int8 逐通道权重（W8） | decode 约 +8%，省显存；MMLU 911 vs 908 |
+| DSpark k=7 | 代码场景 2–3x |
+
+**DSpark 接受率（这是全文最关键的数据）**：代码约 **4.4–4.5** tokens/step，技术散文约 **2.4**，故事约 **1.75**。
+
+**投机宽度随 batch 收缩**（`SPEC_SCHED`，默认 `[[1,1,7],[2,2,4],[3,4,2],[5,256,1]]`）：
+
+> 固定 k=7 时，8 流每步验证 64 个 token，**反而输给完全不投机**（429 vs 545 tok/s）。加了这个调度后 8 流约 575 tok/s，单流不变。
+
+| 流数 | 1 | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| SPEC_SCHED | 196 | 250 | 359 | 426 | 493 | **580** |
+| 固定 k=7 | 167 | 227 | — | 296 | — | 429 |
+| 无投机 | 127 | 205 | — | 349 | — | 545 |
+
+**单卡 24GB 跑 262K —— 最硬的一段工程**
+
+权重占 16.5 GiB，起点只有 3.7K token。关键发现是 vLLM 的 KV planner 的坑：
+
+> 模型有 **12 个** sliding-window / short-conv 缓存，每个都按 `window - 1 + in_flight_tokens` 预留。async scheduling（深度 2）下 in-flight 是 2 × max_num_batched_tokens，64K 时每个请求预留 **2.36 GiB** —— 比 64K 全注意力本身的 2.25 GiB 还多。
+
+解法：
+
+1. `--no-async-scheduling` 砍半（A/B 无损：decode 243 vs 242 tok/s，16K prefill 5.28K vs 5.29K）
+2. `SCONV_TAIL=1`（源自 HyperInkling）：conv kernel 只读每步尾巴的 taps，缓存只留尾巴，前面全映射到 null block
+3. 软件 FP8 E4M3 KV（sm_86 无 FP8 指令，`e4m3.py` 手写编解码，对 `torch.float8_e4m3fn` **位精确**：解码全 256 码、编码 10M 随机值 + 所有边界和 tie case）
+4. 输入 embedding 放 pinned host memory（+0.86 GiB KV，代价约 1% decode / 2.5% prefill）
+5. prompt-logprob warm-up 改 64 行块（原来 1024 行 × 201K vocab fp32 = 0.78 GiB）
+
+结果：3.7K → **262,755 token KV 池**（单卡），双卡 1,325,310。
+
+**实测**：
+
+| | 双卡 262K | 单卡 128K | 单卡 262K（FP8 KV） |
+|---|---|---|---|
+| decode 代码 / 说明 / 故事 | **313 / 166 / 126** | 242 / 130 / 97 | 254 / 126 / 101 |
+| decode step（k=7） | 13.7–14.2 ms | 17.8–18.6 ms | 18.4–19.0 ms |
+| prefill 2K / 16K / 64K | 7480 / 7140 / 6280 | 5800 / 5280 / 4360 | 5420 / 4640 / 3370 |
+| prefill 近满上下文 | 4270（254K 用 59 s） | 3580（127K 用 35 s） | 1650（254K 用 154 s） |
+| 2 / 4 / 8 流合计 | 250 / 426 / 580 | 211 / 317 / — | 190 / 248 / 251 |
+| MMLU | 911/1140 | 912/1140 | 911/1140 |
+| 功耗 / 温度 / 峰值 VRAM | 277 W / 72 C / 21.0 GB 每卡 | 278 W / 67 C / 23.4 GB | 276 W / 68 C / 23.7 GB |
+
+**限制**：
+
+- **死绑一个镜像 digest**。每个 overlay 替换的是那个确切构建（vLLM g7cb5dae22）的整个文件，换 tag 就得重做补丁。这一点 AMD 的源码编译反而更稳
+- **gpu-unlock 是第三方改卡**。GeForce Ampere 的 BF16/FP16 张量核 FP32 累加只有半速，Zagitta 的内核模块在启动时解除。作者承认同机 Qwen 配方 prefill +37%，本次 prefill 数字依赖它。**decode 不受影响**（带宽瓶颈）。坑：GPU reset 后解锁静默失效但模块还加载着（实测一次 64 而非 91 TFLOPS，prefill 低 22%）
+- **否决了自适应投机**：`Adaptive DSpark verify: needs varlen-graph overlays; break-even at batch 1 and temp-0 output not reproducible.` —— 在 3090 上打平甚至负收益，且 temp-0 不可复现。这与 Intel 报的 +15.7% 直接冲突（机制不完全相同，但是明确的警告信号）
+- 单卡 profile 要求显卡不接显示器（要占满整卡）
+
+### 9.5 三家独立收敛的结论
+
+三个作者互不相干，撞上了同一批墙。这是全文最有价值的部分。
+
+#### 9.5.1 相对位置偏置是头号瓶颈
+
+| 仓库 | 诊断 | 解法 |
+|---|---|---|
+| AMD | 偏置被做成 dense per-head mask，把 WMMA flash-attention 踢出可用范围；32k 深度读 2048 token 只有 500 tok/s | far mode：把偏置放进 MMA/WMMA kernel 内部求值 |
+| 3090 | 485K 深度时 full-attention prefill kernel 占 **71%** GPU 时间（每层每次 93.5 ms，约 64 TFLOPS）；偏置只回溯 1024 个 key，但 kernel 对每个 key block 都跑偏置加载和距离 mask | FAR_ATTN：先跑一段只覆盖偏置范围之外的 block（无偏置、无 mask），再跑剩下的；同一 kernel，无二次 merge |
+| Intel | （未明说根因） | SLM 共享 XMX attention + FP32 gate 融进 parallel merge |
+
+**同一个根因，三种解法。** 3090 那句「**偏置只回溯 1024 个 key**」是解开这个结的钥匙 —— 这是 Inkling 2 上最值钱的一条信息。
+
+注意 FAR_ATTN 是 opt-in 且**非位相同**（fp32 rounding 级差异，max relative 1.4e-4），关掉时与原 kernel 位相同。AMD 的 far mode 没有报告数值差异。
+
+3090 的原文细节：
+
+> **Far-block fast path** (`FAR_ATTN=1`, opt-in, `attention_sm90.py`): at 485K depth the full-attention prefill kernel was 71% of GPU time (93.5 ms per layer visit, ~64 TFLOPS). The relative bias only reaches 1,024 keys back, but the kernel ran the bias load and distance masks on every key block. A first loop now covers the blocks wholly before every row's bias extent (no bias, no masks), then the unchanged loop runs the rest; same splits and online softmax, no second kernel or merge. x1.25-1.27 bf16 (= FA2 on the same shape), x1.13-1.15 FP8 (bound by the software E4M3 decode); 500K cold 167 -> ~145 s (4 runs, 144-146 s). Output differs from the shipped kernel at fp32 rounding level (max relative 1.4e-4); with the switch off the kernel is bit-identical to the shipped one.
+
+#### 9.5.2 launch 开销是共同瓶颈
+
+| 仓库 | 数字 |
+|---|---|
+| AMD | 8100 → 约 1215 次 launch/token |
+| 3090 | `moe_align` 从「15 个 kernel × 48 次访问，约 2 ms/token」压成 1 个 Triton kernel |
+| Intel | 关掉 vLLM CUDA graph（`--enforce-eager`），自己用 SYCL graph 捕获 |
+
+48 次访问来自模型结构：24 层存储，其中 6–17 层跑三遍 = 48 次 layer application。**这是 MoE + 循环层架构的必然代价，不是谁写错了。**
+
+#### 9.5.3 投机宽度必须随 batch 收缩
+
+| 仓库 | 机制 |
+|---|---|
+| 3090 | `SPEC_SCHED` 按 batch 定宽：1 流 k=7，2 流 k=4，3–4 流 k=2，5+ 流 k=1 |
+| Intel | `INKLING2_ADAPTIVE_THRESHOLD=0.75` 按请求置信度收缩 |
+| AMD | `INKLING2_SPEC_MULTI_NMAX` 默认 `0,3` —— 3 个以上 slot 生成时干脆不草稿 |
+
+3090 的表述最直接：**固定 k=7 在 8 流时反而输给完全不投机（429 vs 545 tok/s）**。AMD 和 Intel 都没敢明说这句话。
+
+#### 9.5.4 都被迫做了 graph 捕获
+
+- AMD：`-DGGML_HIP_GRAPHS=ON`
+- Intel：`INKLING2_DECODE_GRAPH=1` + `SYCL_UR_USE_LEVEL_ZERO_V2`
+- 3090：保留 vLLM 的 CUDA graph，但 `max_cudagraph_capture_size` 限制在 16–64 token
+
+**"用 vLLM 还是 llama.cpp"不是分水岭，graph 捕获是共同必需品。**
+
+### 9.6 横向对比
+
+#### 9.6.1 架构与改法
+
+| | AMD / llama.cpp | Intel / vLLM+SYCL | 3090 / 配方 |
+|---|---|---|---|
+| 运行时 | llama.cpp b12568-mix | vLLM 0.33 / 0.34 + PyTorch 2.15+xpu | vLLM 官方 inkling-2-mini 镜像 |
+| 硬件 | RX 7900 XTX 24GB (gfx1100) | Arc Pro B70 32GB | RTX 3090 ×1 或 ×2 (sm_86) |
+| 功耗 | 未报告 | 180W（峰值测试 230W） | 280W cap（stock 350W） |
+| 权重 | GGUF Q4_K_M（社区量化） | EXL3 4-bit（社区量化） | **官方 checkpoint 原样 NVFP4** |
+| KV | F16 / q8_0 / q8_0+q4_0 | FP8 E4M3 | bf16 / FP8 E4M3（软件转换） |
+| 改法 | 改 C++/HIP 源码，编译（约 8 分钟） | 编译 .so + patch vLLM Python | **30 个文件只读挂载，不重编译** |
+| commit 数 | 8 | 40+ | 约 20 |
+| 最大上下文 | 262,144 | 262,144 | 单卡 262,144 / 双卡 1,048,576 |
+| 多卡 | 未涉及 | 未涉及 | TP2 |
+
+#### 9.6.2 性能（注意口径不同，不可直接比大小）
+
+| | AMD 1×7900XTX | Intel 1×B70 @180W | 3090 1× | 3090 2× |
+|---|---|---|---|---|
+| decode 代码场景 | ~110 | 165.9 (@4K) | 242 | **313** |
+| decode step | ~21 ms | ~13.5 ms | 17.8–18.6 ms | 13.7–14.2 ms |
+| 反推接受 token/step | ~2.4 (k=3) | ~2.2 (k≤7) | ~4.5 | ~4.5 |
+| prefill @2K | — | 3566 | 5800 | 7480 |
+| prefill @64K | 3048 | 2997 | 4360 | 6280 |
+| 8 流合计 | — | 116.6（4 流） | — | 580 |
+| MMLU | 未报告 | 未报告 | 911/1140 | 911/1140 |
+
+**为什么不能直接比**：
+
+1. 硬件代际不同（RDNA3 / Xe-HPG / Ampere）、显存不同（24/32/24 GB）、功耗不同
+2. 测试口径不同：AMD 报 `llama-server` 端到端；Intel 区分 engine prefill 与 decode，且并发只统计「所有请求都在解码」的时段；3090 是 temp 0 + reasoning "low"，Intel 是 T=0.6
+3. 负载内容不同：3090 的 4.5 token/step 来自代码文本；Intel 的 2.2 含自适应收缩
+4. 3090 开着 gpu-unlock（第三方改卡提升张量核速率），prefill 数字依赖它
+
+#### 9.6.3 你在这张表上的位置
+
+| 实现 | 硬件 | decode 代码场景 | 备注 |
+|---|---|---|---|
+| **本机（本分支）** | 7900 XTX 24GB eGPU | **136.39**（DSpark n=5） | 实测 |
+| 本机（DFlash2） | 同上 | **155–168** | 实测，+20% |
+| AMD Makdok 分支（作者） | 7900 XTX 24GB | 110–111 | README，n=3 |
+| Intel B70 | Arc Pro B70 32GB 180W | 165.9 @4K | Adaptive DSpark-7 |
+| 3090 配方 | RTX 3090 ×2 | 313 | 官方 NVFP4，TP2 |
+| 3090 配方 | RTX 3090 ×1 | 242 | |
+| **nib** | 7900 XTX 24GB | **186.8**（加权） | 手写 HIP |
+| **nib** | 7900 XTX 24GB | **191.2**（code） | |
+| **loom** | 7900 XTX 24GB | 217@2k | Linux only |
+
+**注意**：你的 DFlash2 数字（155–168）已经接近 Intel B70（165.9），而 B70 是 32GB / 180W 的卡。
+
+#### 9.6.4 优劣与适用场景
+
+| | 优势 | 代价 | 适合谁 |
+|---|---|---|---|
+| **AMD** | 8 个 commit，每个都是可读的优化点；far mode 思路最彻底（真把偏置做进 kernel 而非绕过）；源码编译不绑镜像 | 只支持 RDNA3.0；Linux 未测；没有测试套件；社区量化 | 想改 kernel、学原理的人 |
+| **Intel** | 性能最高（真实负载 165.9）；40+ commit 覆盖框架+kernel+算法三层；无损投机；n-gram 第二路径；有完整 benchmark 脚本 | 硬编码 `/lab` 路径；22:44 时间片限制；EXL3 生态锁死；关掉了 vLLM 招牌功能 | 想理解 serving 框架层能榨出多少 |
+| **3090** | 官方权重原样；不重编译，门槛最低；单卡 262K；双卡 1M；11 个测试脚本 + raw JSON + bit-exactness 对照 + 「试过并否决」清单；可复现性最好 | 死绑镜像 digest；依赖第三方改卡；三个 kernel 静默失败；否决了自适应投机 | 想立刻跑起来、要可复现的人 |
+
+#### 9.6.5 工程严谨度
+
+| | 测试 | 原始数据 | 位精确对照 | 否决记录 |
+|---|---|---|---|---|
+| AMD | 部分（`test-backend-ops` case） | 无 | 有提及（"bit-identical"） | 无 |
+| Intel | 20+ 脚本（`scripts/`） | 部分（benchmark archive） | 有提及 | 无 |
+| 3090 | 11 个测试脚本 + `run_suite.sh` | **每次运行都有 raw JSON** | **35/35、72/72、E4M3 全 256 码** | **12 条「试过并否决」** |
+| **nib** | `nib_kernel_test` 9/9 PASS + BetterBench | `docs/betterbench_*.json` | `scripts/spill_audit.sh` 0 spills | 部分 |
+
+3090 的 `docs/NOTES.md` §7「Tried and rejected」一节价值极高，里面 12 条否决记录（Full-attention BLOCK_M=64 是 0.84x、tail pipeline 3 段 -2%、DSpark k=4 单流 227 vs 245、`KV_MARGIN_MB=256` 能启动但长 prefill OOM 等）省下的时间比任何优化都多。
+
+#### 9.6.6 可直接拿走的结论
+
+1. **相对位置偏置只回溯 1024 个 key** —— Inkling 2 上最值钱的一条。AMD 和 3090 各自独立发现，做法不同（一个做进 kernel，一个跳过 block）但都有效
+2. **投机宽度必须随 batch 收缩**，固定宽度在多流下会输给完全不投机。3090 给了完整数据表
+3. **vLLM 的 sliding-window / short-conv 预留是隐藏的内存杀手**：12 个缓存 × in-flight 预留，64K 时每请求 2.36 GiB，比 64K 全注意力本身还多。llama.cpp 没这个问题 —— 这是「用 vLLM」的真实成本，Intel 那边也为此关掉了 prefix caching 和 CUDA graph
+4. **提高 tok/s 先看接受率**。单步成本三家都在 13–21 ms 量级，吞吐差 2 倍来自接受率 2 倍
+5. **量化的数值一致性影响投机接受率**。官方权重（3090）> EXL3（Intel）> GGUF（AMD）这条链上，接受率 4.5 > 2.2 ≈ 2.4，值得单独验证
+
+---
+
+## 10. 行动清单
+
+按「成本 × 收益」排序，每步都有明确的验收标准。
+
+### 第 0 步：加一个参数（10 分钟）⭐ 先做这个
+
+```bash
+# 在现有最优命令上加：
+--spec-draft-sampling probabilistic
+# 确认 p_min = 0（默认就是）
+# 验收：temp 1.0 下接受率 vs 66.2%
+```
+
+如果提到 75%+，按算术 136 → 155+。
+
+### 第 1 步：五种 ngram（半天）
+
+```bash
+# 用代码场景，逐个测
+--spec-type ngram-mod        # 优先：n_min=48，为代码设计
+--spec-type ngram-map-k4v
+--spec-type ngram-cache
+--spec-type ngram-simple
+--spec-type ngram-map-k
+# 验收：哪个在代码场景下 > 136.39
+```
+
+### 第 2 步：温度实验（1 小时）
+
+```bash
+# --temp 0.6 / 0.8 对比 1.0，看接受率与质量
+# 验收：给出「接受率 × 质量」的权衡表
+```
+
+### 第 3 步：`p_split` 语义（1 小时，读代码）
+
+```bash
+# common.h:348  p_split = 0.1f  "speculative decoding split probability"
+# NOTES-local.md 里完全没提过这个参数
+# 验收：搞清它控制什么，能否调
+```
+
+### 第 4 步：probabilistic 的成本（半天）
+
+```bash
+# speculative.cpp:1605 显示 probabilistic 会强制 all_outputs
+# 意味着多算 logits
+# 验收：给出「接受率提升 vs 多算 logits」的净值
+```
+
+### 第 5 步：核实 `mix_rows`（半天）
+
+```bash
+# 数验证批图里的 CONT/PERMUTE 次数
+GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
+# 对比 n_tokens=1（decode）与 n_tokens=6（verify）的 CONT 计数
+# 验收：若 verify 的 CONT >> decode，§3.1 成立
+
+# 检查 n_q / n_states 实际值
+# 在 ggml_cuda_ink2_match_mix 里打印，或看 layer.attn_res_query 的 ne[1]
+# 验收：若 n_q > 3 或 n_states > 6，融合不命中，就是这里
+```
+
+### 第 6 步：重算 A 组（半天）
+
+```bash
+# 用当前 n=5 / 66.2% 重测 A1（验证批 attention）和 A3（moe_gemv 倍数）
+# 验收：给出新的每 step / 每 token 分解表
+```
+
+### 第 7 步：`wo_ud` 字节数（1 小时）
+
+```bash
+# tracer 里看 MUL_MAT bf16 的实际字节数
+# 确认是不是 3090-turbo 说的 680 MB/step
+# 验收：给出 wo_ud 占每步读取总量的百分比
+```
+
+### 第 8 步：核实 4-D transpose（半天）
+
+```bash
+# 在 ggml_cpy_scalar_cuda 入口打印 can_be_transposed
+# 验收：确认 line 306 走的是标量还是 tiled 分支
+```
+
+### 第 9 步：量化对比（半天）
+
+```bash
+# 用 nib 的 NVFP4-Mixed (L0-19 NVFP4 + L20-23 Q8_0)
+# 对比现在的 UD-Q4_K_XL，看 KLD 和接受率
+# 验收：KLD 是否从 0.0107 降到 0.0033
+```
+
+### 第 10 步：DFlash2 block_size（半天）
+
+```bash
+# 查 dspark 模型元数据的 block_size，看能否改
+# 验收：能否构造 block_size=4 的 drafter
+```
+
+### 第 11 步：shortlist head（2-3 天）
+
+```bash
+# 给 drafter 加 32k shortlist，draft logits 只在这上面算
+# 验收：draft 每轮成本是否下降，接受率是否上升
+```
+
+### 第 12 步：理解 nib 的非投机 141（持续）
+
+```bash
+# 对比 288-452 节点 vs 你的 12,464 节点
+# 找哪些 op 还能融合
+# 参考 §4.3 SoA 重排、§4.4 零 spill
+```
+
+---
+
+## 11. 参考
+
+### 11.1 本仓库
+
+| 文件 | 内容 |
+|---|---|
+| `NOTES-local.md` | 105 KB，本机全部测量记录 |
+| `common/common.h:344-371` | `common_params_speculative_draft` 全部参数 |
+| `common/speculative.cpp` | 投机实现（163 KB） |
+| `src/models/inkling2.cpp` | Inkling 2 计算图（1089 行） |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | 融合匹配框架（`match_*` 系列） |
+| `ggml/src/ggml-cuda/inkling2-fused.cu` | 融合 kernel（3106 行） |
+| `ggml/src/ggml-cuda/cpy.cu` | 转置 kernel |
+| `grammars/` | 9 个 gbnf（grammar 与投机目前解耦） |
+| `scripts/inkling2-amd/` | `start.bat`、`stop.bat`、`wmma_peak_i8.cpp` |
+| `tests/moe_batch.rs` | moe_gemv 微基准 |
+
+### 11.2 关键代码位置速查
+
+| 主题 | 位置 |
+|---|---|
+| `probabilistic` 参数 | `common.h:354` |
+| `probabilistic` 分支 | `speculative.cpp:374, 2430` |
+| seed 链 | `speculative.cpp:383, 2439` |
+| `all_outputs` | `speculative.cpp:1605` |
+| `sample_rnn` | `speculative.cpp:1624` |
+| `p_min` 交互警告 | `speculative.cpp:3658-3660` |
+| 五种 ngram | `speculative.cpp:84-88` |
+| `p_split` | `common.h:348` |
+| `n_min` | `common.h:345` |
+| `backend_sampling` | `common.h:352` |
+| `INKLING2_DSPARK_DEV` | `speculative.cpp:1515` |
+| `match_mix` | `ggml-cuda.cu:4796-4898` |
+| `rows_first` 传递 | `ggml-cuda.cu:6953` |
+| `depth_mix_supported` | `inkling2-fused.cu:305-307` |
+| `rows_first` stride | `inkling2-fused.cu:330-331` |
+| `mix_rows` | `inkling2.cpp:528-548` |
+| `can_be_transposed` | `cpy.cu:461-464` |
+| 3-D 折叠 | `cpy.cu:206-247` |
+| `cpy_scalar_transpose` | `cpy.cu:45-104` |
+| `match_gate`（12 节点，bit 4） | `ggml-cuda.cu:4909` |
+| trace key（MUL_MAT） | `ggml-cuda.cu:7050-7053` |
+| `fattn-banded.cu` split | `fattn-banded.cu:1079` |
+| 相对偏置路径 | `inkling2.cpp:306` |
+| mix permute | `inkling2.cpp:540` |
+| `table` permute | `inkling2.cpp:917` |
+| `kq_b` permute | `inkling2.cpp:951, 964` |
+
+### 11.3 外部仓库
+
+**同卡 / 高价值**
+
+- **`Chromadera/nib`**：https://github.com/Chromadera/nib（54★，同卡 186.8 tok/s）
+  - `src/dspark_mtp.cpp`（47 KB）：shortlist head、无损采样、safetensors 解析
+  - `src/kernels_sparse_global.hip`（126 KB）：Quest 稀疏注意力
+  - `src/kernels_core.hip`（159 KB）：核心 kernel
+  - `src/kernels_step7i_fused.hip`（121 KB）：融合步
+  - `src/kernels_decode_fused.hip`（106 KB）：decode 融合
+  - `src/kernels_fa_relbias.hip`（98 KB）：相对偏置 FA
+  - `src/kernels_moe_v3.hip`（74 KB）：MoE
+  - `src/kernels_gemv_soa.hip`（50 KB）：SoA GEMV
+  - `docs/rx7900xtx/`：同卡完整报告
+  - `scripts/spill_audit.sh`：零 spill 验证
+
+- **`BenoitRanque/inkling2-loom-rx7900xtx`**：https://github.com/BenoitRanque/inkling2-loom-rx7900xtx（同卡 Loom 217@2k，需 Linux）
+
+**思路可搬**
+
+- **`Avyukth/inkling2-mini-3090-turbo`**：https://github.com/Avyukth/inkling2-mini-3090-turbo（`wo_ud` 量化数据）
+- **`TheInfamousJrod/inkling2-sm86-lossless-tuning`**：https://github.com/TheInfamousJrod/inkling2-sm86-lossless-tuning（Markov 融合 2.93×）
+
+**三份社区方案**
+
+- **`Makdok/llama.cpp-inkling2-amd`**：https://github.com/Makdok/llama.cpp-inkling2-amd（你的基座）
+- **`Danmoreng/intel-b70-inkling2-mini-vllm`**：https://github.com/Danmoreng/intel-b70-inkling2-mini-vllm（无损投机 + n-gram 第二路径）
+- **`lulakien/inkling2-mini-3090-recipe`**：https://github.com/lulakien/inkling2-mini-3090-recipe（最完整的工程方法论）
+
+**负面参照**
+
+- **`ellis-x/Inkling2Mini-for-Inkling2Mini`**：https://github.com/ellis-x/Inkling2Mini-for-Inkling2Mini（AI 自写引擎，DSpark 投机被量化否决；35 个分支 s000-s033）
+- **`lmvdz/inkling-loopcd-hillclimb`**：https://github.com/lmvdz/inkling-loopcd-hillclimb（LoopCD 慢 5%；GaaD 思路）
+
+**不适用**
+
+- `SaloQT/rdna4-amd-infer`：https://github.com/SaloQT/rdna4-amd-infer（RDNA4 221 tok/s）
+- `ruambo/Strata-gfx906`、`li0xffff7/ninfer-inkling2-kvmem-5070`、`pegainfer-project/kern-inkling-2mini`、`zapabob/inkling2-cuda-engine`、`spk-c/ninfer-all-rtx4090`、`synchopate/llama-modchip`、`turbo-tan/tqllm`、`benmaster82/Pithos`、`marfrit/arcint`
+
+### 11.4 论文
+
+- LoopCD：arXiv:2610.02185（对比解码，跨 pass）
+- GaaD：arXiv:2611.28349（Grammar-as-a-Drafter）
+- 2-bit SRFT KV-cache compression：arXiv:2611.29092（32 GB Mac 长上下文，17.09 tok/s @ 256K，不适用）
+
+---
+
+*整理日期：2026-12-01。合并自四轮调研，数据无删减。代码位置基于 `inkling2-amd` 分支当时快照。*
