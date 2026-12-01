@@ -924,6 +924,36 @@ Both ends are now counted apart (`first and last launch` in the header line). Th
 (`MUL_MAT bf16` at 6,137 us a call in run 1 against a normal 250 us), which is warm-up and not a property of the op. So a
 profile should still be taken from a graph after the first, which `GGML_CUDA_INK2_TRACE_GRAPH=n` now makes easy.
 
+## What a prompt graph really costs, measured with a tracer that reproduces (2026-12-01)
+
+With the tracer fixed (the two commits before this one) a 32,768-token prompt graph reads, on its second run so that the
+warm-up is gone, 752 ms and 5,538 launches:
+
+| op | calls | total | each | share |
+|---|---:|---:|---:|---:|
+| FLASH_ATTN_EXT f16 kv 2560 plain | 480 | 183.5 ms | 382.4 us | 24.4 % |
+| CONT | 1,033 | 145.2 ms | 140.5 us | 19.3 % |
+| FUSED SIGMOID x8 | 48 | 125.9 ms | 2,623.8 us | 16.7 % |
+| FLASH_ATTN_EXT_BANDED q8_0 kv 9728 far | 16 | 49.1 ms | 3,071.1 us | 6.5 % |
+| MUL_MAT q8_0 k2304 n3072 | 96 | 34.8 ms | 362.3 us | 4.6 % |
+| MUL_MAT f32 k4608 n64 | 96 | 20.0 ms | 208.5 us | 2.7 % |
+
+**The sliding-window layers are the top item and they are not on the stock kernel.** The 480 calls of `kv 2560` are the
+40 sliding-window layers over 12 ubatches, and they run the banded op with the far bias; `fattn-banded.cu:1077` hands a
+far op with a WMMA-capable shape to `ggml_cuda_flash_attn_ext`, which is why the launch appears under a plain
+`FLASH_ATTN_EXT` key. Two earlier readings of this file got that wrong in opposite directions, which is why the trace key
+now says `plain` for an op that really is a plain op and the dispatch note sits next to it.
+
+Per key and per query the two attention paths are close: 382.4 us over 2,560 keys is 0.149 us a key, 3,071.1 us over
+9,728 keys is 0.316 us a key, and the far path carries a 1,025-row bias table the ring does not. There is no large
+inefficiency visible here; the ring is 40 layers of 1,536 queries against 2,560 keys, which is simply a lot of attention.
+
+**CONT is 19.3 % and is not waste** (see the earlier section: 151 MB per call at 1,094 GB/s).
+
+**`FUSED SIGMOID x8` at 2,623.8 us a call, 48 calls, 125.9 ms** is the one item in this table nobody has looked at. It is
+a fused group of eight element-wise nodes; 2.6 ms for a few 2,304 x 1,536 passes is 10 to 20 times what the traffic
+suggests, and it is now the second largest item after attention. That is where the next measurement should go.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.

@@ -7059,7 +7059,10 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
             key += std::string(ggml_flash_attn_ext_banded_get_far(node) ? " far" : " local") +
                 " q " + std::to_string(node->src[0]->ne[1]);
         } else {
-            key += " stock"; // GGML_OP_FLASH_ATTN_EXT: the stock kernel, not the banded one
+            // GGML_OP_FLASH_ATTN_EXT: a plain op, no far bias. Note that a banded op with a far bias and a WMMA-capable
+            // shape is dispatched to ggml_cuda_flash_attn_ext (fattn-banded.cu:1077), so its launch shows up as a
+            // BANDED key, not as this one; the sliding-window layers of a prompt do that.
+            key += " plain";
         }
     }
     hist[key]++;
