@@ -2810,6 +2810,8 @@ Pack 的兼容性说明：
 
 #### 8.3e.9 Nib-Pack 和标准 GGUF 的差别：只多一个张量
 
+> 本节 ①-⑦ 讲**技术差异**（差在哪、怎么在 llama.cpp 上支持），⑧ 讲**作者动机与三档取舍**（为什么造它、你该选哪档、值不值）。
+
 ##### 标准部分（完全一致）
 
 **`GGML_TYPE_NVFP4 = 40` 在本仓库就是标准类型**（`ggml/include/ggml.h:259`）：
@@ -3058,6 +3060,105 @@ if (i + 5 < cgraph->n_nodes && nd[1]->op == GGML_OP_RESHAPE && nd[2]->op == GGML
 
 **这是零改动、一天内能做完的验证**，能先回答「kernel 差距到底有多大」，再决定要不要投入 scale2 的 1-2 天。
 
+##### ⑧ 官方为什么专门造一个 pack 变种（动机 + 三档取舍）
+
+前面讲的是「差在哪」。这里补一个容易漏掉的问题：**标准 GGUF 已经有一堆（ggml-org / unsloth），为什么还要单独做一个 pack？**
+
+###### 先说清一件事：没有独立设计文档
+
+查了三处源头：
+
+| 位置 | 内容 |
+|---|---|
+| nib `docs/` | **只有**各 GPU 报告（`rx7900xtx/`、`rx7900xt/`、`rx9070xt/`、`rx7800xt/`、`rx9060xt/`）+ `GBENCH_EVAL.md` + BetterBench 数据 + logo。**没有 pack/format 规范文档**（`docs/NIB_PACK_FORMAT.md` 不存在，404） |
+| nib `README.md` | 「Weights Setup」小节末尾的 *“Why three NVFP4 tiers + GSQ-RCO?”* 段落 |
+| HF model card | 开头的 *“Which Quant Should I Download?”* 段落（由 `degenmeowster` 撰写） |
+
+**所以动机是「顺带解释」而不是「正式设计文档」。** 下面四条是按这两处原文 + 尺寸/KLD 数据整理出来的。
+
+###### 理由一：模型本来是混合精度，通用 GGUF 全都在浪费
+
+Thinking Machines 原始发布就不是单一精度：
+
+| 部分 | 原生精度 |
+|---|---|
+| `L0..19` MoE 专家 | **NVFP4** |
+| `L20..23` MoE 专家 | **MXFP8** |
+| attn / embd / LM head / loop controller / norm | BF16 |
+
+上游 `ggml-org` 的 Q8_0 把 `L0..19` **上采样成 8-bit** → 25.91 GiB，**凭空多 9.5 GiB，质量零收益**（README 原话：`+9.5 GiB bloat for zero quality gain`）。
+
+Nib-Pack 不做这一步，直接按原生网格装 —— `NVFP4-Mixed` 就是 16.42 GiB。
+
+###### 理由二（对你最关键）：上游 llama.cpp 根本消费不了它
+
+这不是「顺手优化」，而是**硬理由**。Nib-Pack 用标准 `GGML_TYPE_NVFP4(40)`，但配了伴生 F32 `scale2` 张量。HF card 原文：
+
+> All three GGUFs use `GGML_TYPE_NVFP4 (40)` with companion F32 `scale2` tensors … **Standard upstream llama.cpp does not consume the companion `scale2` tensors out of the box.**
+
+**所以它不能用 ggml-org / unsloth 的现成文件顶替** —— 想要这个精度，就必须专门做一个 pack，并让引擎认 `scale2`。nib 的 kernel 就是按这个布局写的（详见本节 ①-⑦）。
+
+###### 理由三：显存分档是真实需求，不是凑数
+
+三档共用**同一套** Q8_0/F32 的 attn、embd、LM head、loop controller，**只改最后 4 层 MoE 专家转不转 NVFP4**：
+
+| 档 | MoE 布局 | 磁盘（GiB） | KLD | Same Top-1 | 目标卡 |
+|---|---|---:|---:|---:|---|
+| **NVFP4-Mixed** | `L0-19` NVFP4 / `L20-23` Q8_0 | **16.42** | **0.0033** | 97.46% | 24-48 GB（XTX / R9700 / W7900 / W7800） |
+| **NVFP4-23** | `L0-22` NVFP4 / `L23` Q8_0 | 14.99 | 0.00483 | 97.10% | 20 GB（7900 XT：解锁 262k + MTP + 4K Vision + slots 8） |
+| **NVFP4-All** | `L0-23` 全 NVFP4 | 14.52 | 0.00529 | 96.98% | 16 GB（9070 XT / 7800 XT / 9060 XT） |
+
+**为什么必须有 -All 档**：16 GB 卡上 Mixed 根本塞不进「262k ctx + MTP + Vision」，只能靠削 MoE 换空间。
+
+**关键结论：三档在同一个 GPU 上速度差异只有 ±1.4%**（HF card 原文）。所以降档纯粹是「拿一点 KLD 换 1.4-1.9 GiB 显存」，**没有速度代价** —— 这让选档变成一个纯粹的显存预算问题，不用在速度和质量之间纠结。
+
+###### 理由四：顺手拿到「同尺寸质量更优」
+
+这条原本大概是副产品，但对你很有用：
+
+| 量化 | 大小 | KLD（vs 8-bit 参照） |
+|---|---:|---:|
+| **Nib-Pack `NVFP4-All`** | **14.52 GiB** | **0.00529** |
+| Nib-Pack `NVFP4-23` | 14.99 GiB | 0.00483 |
+| Nib-Pack `NVFP4-Mixed` | 16.42 GiB | **0.0033** |
+| `ggml-org` `IQ4_NL` | 16.42 GiB | 0.0095 |
+| **`unsloth` `UD-Q4_K_XL`（你现在用的）** | **16.42 GiB** | **0.0107** |
+| `ggml-org` `Q8_0`（参照） | 25.91 GiB | 0.0030 |
+
+`NVFP4-All` 比同尺寸通用 4-bit **小 1.90 GiB 且 KLD 低近一半**。这不是量化技巧的功劳，是「别把原生 NVFP4 上采样再压回去」的功劳。
+
+> 交叉对比注意：`ggml-org` 的 KLD 是对 BF16 算的，本 pack 和 unsloth 是对 8-bit 参照算的，unsloth 还用了独立 held-out 集。所以跨行不能直接相减，只能看量级。
+
+###### 对你的两条结论
+
+**结论一：`NVFP4-Mixed` 就是你现在这套的「正解版」。**
+
+你跑的是 `UD-Q4_K_XL`，16.42 GiB / KLD **0.0107**；`NVFP4-Mixed` 同样 16.42 GiB / KLD **0.0033** —— **同尺寸好 3.2 倍**。
+
+**这修正了 §8.3e.11 A 组第 1 项的价值判断**：它不只是「模型小 13% 省带宽」，而是**质量与速度同时收益的唯一一项**。原先把 A1 当纯粹的带宽项，低估了。
+
+**结论二：你 24 GB 该选 `Mixed`，但 `-23` 值得作为备选。**
+
+- 你现在 `-c 32768`，全吃下后推算能到 ~150k（§8.3e.11）
+- `Mixed` 16.42 GiB 装 262k `q8_0` KV + MTP + Vision 在 XTX 上是官方验证配置（22.18-23.08 GiB）
+- 若要极限上下文（nib 用满 262,848），`-23` 省 1.43 GiB ≈ 多换 ~15-20k KV 空间，代价是 KLD 0.0033→0.00483
+
+**结论三：`scale2` 是所有选项的前置条件，但接口已经就位。**
+
+我原先以为要「从零加一条量化路径」，核实后发现 `ggml_cuda_get_mul_mat_id_scale`（`ggml-cuda.cu:2538`）和 `ggml_cuda_ink2_match_moe_situ`（`ggml-cuda.cu:5156-5182`）**已经支持 per-expert F32 scale 并会传给融合 kernel**，条件只是 `F32 + 连续 + nelements == n_experts`。
+
+也就是说**座位已经有了，缺的只是 loader 把 `scale2` 读进来、图里把 4 个节点建出来**（本节 ③ 的三步改动，1-2 天）。
+
+**结论四：先花一天验证，再决定要不要投 1-2 天。**
+
+§8.3e.9 ⑦ 的方案（换 `IQ4_NL`，零改动）能先回答「kernel 差距有多大」；但它 KLD 0.0095 只比你现在好 1 档，**回答不了「scale2 值不值」**。所以两件事要分开做：
+
+| 目的 | 做法 | 成本 |
+|---|---|---|
+| 摸 kernel 差距 | 换 `IQ4_NL`（llama.cpp 直接能装） | 半天 |
+| 摸 scale2 价值 | 改 loader + 建图（本节 ③） | 1-2 天 |
+| 摸 `-23` vs `Mixed` | 两个都下，各跑一次 decode + KLD | 半天（+14 GB 下载） |
+
 #### 8.3e.10 那 78% 差距怎么拿：三块拆解与可拿性
 
 §8.3e.8 把 1.78× 拆成「模型 13% + kernel 58%」，但**没把 kernel 那 58% 拆开**。这里用两边的 profile 对齐。
@@ -3205,9 +3306,13 @@ ggml **允许**加新的 `GGML_OP_*`，也允许一个自定义 op 内部做任�
 
 | # | 项 | 来源 | 影响 | 工作量 |
 |---|---|---|---|---|
-| 1 | **Nib-Pack `scale2`**（per-expert F32） | nib pack | 模型更小 + KLD 3× | 1-2 天 |
+| 1 | **Nib-Pack `scale2`**（per-expert F32） | nib pack | 模型更小 + **KLD 3×** | 1-2 天 |
 | 2 | **SoA 重排**专家权重 | **nib** | 带宽 | 2-4 天 |
 | 3 | 混合 KV（全局 Q4 / 本地 Q8） | **Nibble / Arcan** | 长上下文显存 | 2-3 天 |
+
+> **A1 是唯一「质量与速度同时收益」的项**（§8.3e.9 ⑧）。同尺寸 16.42 GiB 下 KLD **0.0107 → 0.0033**，同时可选 `-All` 档再省 1.90 GiB 权重读取。原本按纯带宽项估它只值 9%，实际它还会通过**提高接受率**间接放大 `L`（§8.3e.11 的 `L` 敏感度最高）。
+>
+> 三档均可选，**速度差 ±1.4%（官方数据）**，所以选档只看显存预算：24 GB XTX → `Mixed`（262k + MTP + Vision 已验证）；要极限上下文 → `-23`（省 1.43 GiB）。
 
 ##### B. kernel 层（7 项）
 
@@ -3267,7 +3372,7 @@ ggml **允许**加新的 `GGML_OP_*`，也允许一个自定义 op 内部做任�
 | 2 | hot31k drafter（15） | **30 分钟** | `T_draft` −25% |
 | 3 | 五种 ngram（18） | 半天 | 未知 |
 | 4 | DFlash2（17） | 半天 | `L` |
-| 5 | scale2 / Nib-Pack（1） | 1-2 天 | 模型 −13% + KLD 3× |
+| 5 | scale2 / Nib-Pack（1） | 1-2 天 | 模型 −13% + **KLD 3× → `L` ↑** |
 | 6 | 零拷贝 + GPU argmax（11/12） | 2-4 天 | 小但确定 |
 | 7 | NT + Infinity Cache（4） | 2-5 天 | 带宽，最大单项 |
 | 8 | 融合 QKV+attention（5） | 1 周 | launch + 局部性 |
@@ -3275,6 +3380,8 @@ ggml **允许**加新的 `GGML_OP_*`，也允许一个自定义 op 内部做任�
 | … | 单体 kernel（20） | 2-4 个月 | 最后再做，且要先测边际收益 |
 
 **前 5 项加起来 2-3 天，可能拿到一半的收益。**
+
+**顺序上的一个提醒**：第 5 项（scale2）虽然排在后面，但它是**唯一同时动「权重读取量」和「接受率」的项**，而 §8.3e.11 下面的敏感度表显示 `L` 是全链条最敏感的变量。如果第 1-4 项（草稿层）调完后 `L` 已经顶到 3.2+，那第 5 项的边际价值就主要剩带宽；如果 `L` 卡在 2.7-2.8，第 5 项就该提前做。**所以做完第 1-4 项后先看一眼 `L`，再决定第 5 项的排位。**
 
 ##### 全吃下后的资源画像（推算）
 
@@ -3304,7 +3411,7 @@ ggml **允许**加新的 `GGML_OP_*`，也允许一个自定义 op 内部做任�
 
 | # | 项 | VRAM 变化 |
 |---|---|---:|
-| 1 | **模型 UD-Q4_K_XL → NVFP4-All** | **−1.90 GiB** |
+| 1 | **模型 UD-Q4_K_XL → NVFP4-All** | **−1.90 GiB**（选 `-23` 则 −1.43；`Mixed` 同尺寸 ±0 但 KLD 3× 优） |
 | 15 | **hot31k 降维 drafter** | **−约 0.17 GiB**（421 → ~250 MiB） |
 | 17 | DFlash2（若改用） | −0.14 GiB（687 → 549 MiB） |
 | 2 | SoA 重排 | ≈0（同字节，换布局；加载期需临时 staging） |
