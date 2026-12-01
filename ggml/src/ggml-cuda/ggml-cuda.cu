@@ -7063,7 +7063,7 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
     hist[key]++;
     ggml_cuda_ink2_trace_state().cur = key;
 
-    // GGML_CUDA_INK2_SEQ=start,count: the launches of that node range, in execution order, for the second large graph
+    // GGML_CUDA_INK2_SEQ=start,count: the launches of that node range, in execution order, for the first traced graph
     static const char * seq = getenv("GGML_CUDA_INK2_SEQ");
     static int seq_start = 0;
     static int seq_count = 0;
@@ -7077,7 +7077,7 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
             seq_graph++;
         }
         prev = i;
-        if (seq_graph == 2 && i >= seq_start && i < seq_start + seq_count) {
+        if (seq_graph == 1 && i >= seq_start && i < seq_start + seq_count) {
             const ggml_tensor * out = cgraph->nodes[i + nodes_to_skip];
             std::string srcs;
             for (int j = 0; j < GGML_MAX_SRC && node->src[j]; ++j) {
