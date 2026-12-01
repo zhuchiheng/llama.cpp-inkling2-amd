@@ -21,7 +21,7 @@
 - [5. 接受率：跨方案的核心变量](#5-接受率跨方案的核心变量)
 - [6. 量化质量](#6-量化质量)
 - [7. 已封方向（不要重试）](#7-已封方向不要重试)
-- [8. 外部方案全景](#8-外部方案全景)
+- [8. 外部方案全景](#8-外部方案全景)（含 **§8.4 Drafter 生态全景**）
 - [9. 三份社区方案深度对比](#9-三份社区方案深度对比)
 - [10. 行动清单](#10-行动清单)
 - [11. 参考](#11-参考)
@@ -65,17 +65,21 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 | 优先级 | 项目 | 预期收益 | 风险 | 依据强度 | 章节 |
 |---|---|---|---|---|---|
 | **P0** | `--spec-draft-sampling probabilistic` | 接受率 66.2% → ? | 无 | 代码已核实，完整实现 | §2.1 |
+| **P0** | **换 hot31k 降维 drafter** | 混合 prompt +6.3%（他人实测） | 低（只换文件） | **仓库已支持 `d2t`** | **§2.0** |
 | **P1** | 五种 ngram 逐个测 | 未知 | 无 | 你只试过一种 | §2.2 |
+| **P1** | **自造中文/代码词表** | 未知，可能超过 +6.3% | 低 | 脚本已给 | **§2.0.4** |
 | **P2** | 修 `mix_rows` 非融合路径 | 验证批 −1~2 ms/token | 低 | 代码已核实 | §3.1 |
-| **P3** | 按 66.2% 重算 A 组经济性 | 决定后续优先级 | 无 | 原分析基于 37.9% | §5.4 |
+| **P3** | 按 66.2% 重算 A 组经济性 | 决定后续优先级 | 无 | 原分析基于 37.9% | §3.11 |
 | **P4** | `2304×384` 小 n Q8_0 合并 | decode 数 ms | 中 | 笔记实测 50% roofline | §3.7 |
 | **P5** | `wo_ud` 量化 | 需先核实 | 低 | 别人测出、你没测 | §3.3 |
 | **P6** | 深上下文 6 ms/token 归因 | 未知，可能 0 | 无 | 笔记明确列为未解 | §3.8 |
-| **P7** | shortlist head | 接受率 + draft 提速 | 中 | nib 实测 | §3.4 |
+| **P7** | ~~shortlist head~~ → **已被 §2.0 覆盖** | — | — | 用现成的 hot31k 即可 | §3.4 |
 | **P8** | NVFP4 分层量化 | 质量 ×3 | 低 | 纯数据 | §6 |
 | **P9** | 4-D transpose | prefill −13.7% 图 | 低 | 代码已核实但收益待估 | §3.2 |
 | **P10** | Quest 稀疏注意力 | 长上下文 +184% | 高 | nib 实测 | §3.6 |
 | **P11** | GaaD（grammar 作 draft） | 未知 | 中 | 真正空白点 | §3.5 |
+| **P12** | 训练专用 drafter（LiLiCorr 等） | 未知 | **高**（要训练） | 有人在做 | §8.4 |
+
 
 ### 0.3 三处对原笔记的修正
 
@@ -290,9 +294,131 @@ prefill 读 145,265 token 在 1,632-1,815 tok/s。**深度处 banded attention �
 
 ## 2. 立刻能试的（不改代码）
 
+### 2.0 换个 drafter：现成的 hot31k 降维词表 ⭐ 与 2.1 并列最高优先级
+
+**这是本轮搜索最重要的发现。**
+
+#### 2.0.1 仓库已支持降维 draft vocab
+
+`src/models/dflash.cpp:111-117`：
+
+```cpp
+// reduced draft vocab (optional): d2t maps draft rows to target token ids
+int64_t n_vocab_draft = n_vocab;
+const struct ggml_tensor * d2t_meta = ml->get_tensor_meta("d2t");
+if (d2t_meta) {
+    n_vocab_draft = d2t_meta->ne[0];
+    d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
+    LLAMA_LOG_INFO("%s: DFlash using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long) n_vocab_draft);
+}
+```
+
+**而且 DSpark 路径直接吃这个参数**（`dflash.cpp:121`）：
+
+```cpp
+case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
+```
+
+应用在 `dflash.cpp:519-531`：把 draft logits 通过 `d2t` scatter 回目标词表（其余填 `-INFINITY`）。
+
+**这意味着：不需要改一行代码就能用降维 drafter。** 加载时会打印 `DFlash using d2t mapping (draft_vocab_size = ...)` 确认生效。
+
+#### 2.0.2 现成的文件：`cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF`
+
+https://huggingface.co/cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF（481 下载，2026-11-26）
+
+**做法**：
+
+- 用官方 `mtp.safetensors` 转 GGUF，`--outtype q8_0`
+- `d2t`（I64，**31,740 条**）：draft 行 → target token id
+- `output.weight` [2304 × 31,740] Q8_0：目标 LM-head 对应行的 Q8_0（原样拷贝，不重新量化）
+- `markov_w2` 裁到同样行
+
+**效果**：每个 draft 步读和排序的输出行数**少 6.3 倍**（31,740 vs 200,058）。
+
+**实测（AMD Radeon 890M gfx1150 Strix Point APU，Vulkan，llama.cpp `244640b7f`）**：
+
+32 个 chat prompt（tool-call JSON / code / mixed / prose 各 8），greedy，最多 256 token：
+
+| drafter | tool calls | code | mixed | prose | 全部 32 | 时间加权 | 接受率 |
+|---|---|---|---|---|---|---|---|
+| full Q8_0 | +21.2 % s | +9.3 % s | +5.1 % | -14.4 % s | +4.5 % | +3.0 % | 55.4 % |
+| **hot31k（这个文件）** | +21.3 % s | +12.0 % s | +6.4 % s | -11.5 % s | **+6.3 % s** | +5.1 % | 52.9 % |
+| 43,029-token 变体 | +22.8 % s | +10.1 % s | +6.5 % s | -11.8 % s | +6.1 % s | +4.8 % | 52.9 % |
+
+`s` = 5% 显著。无 draft 基线 13.8 tok/s，用这个文件后均值 14.8 tok/s。
+
+**用法**：
+
+```bash
+llama-server -m Inkling-2-Mini-Q8_0.gguf -ngl 99 --jinja \
+  -md Inkling-2-Mini-DSpark-q8_0-hot31k.gguf -ngld 99 \
+  --spec-type draft-dspark --spec-draft-n-max 2
+```
+
+注意作者在**他们的硬件**上测出 `n-max 2` 最优（1-7 全扫过），并说「更快的硬件可能偏好 3」。
+
+#### 2.0.3 但要看清楚它的 caveats
+
+作者自己列的三条，**每条都和你相关**：
+
+| Caveat | 原文 | 对你的影响 |
+|---|---|---|
+| **散文变慢** | 「Prose gets slower with any DSpark drafter on this hardware. Verifying 3 tokens costs about 1.8 times a 1-token decode here, because Vulkan's MoE mat-vec kernel dispatches once per token」 | 这是 **Vulkan 的特性**。你走 HIP，MoE kernel 已融合，验证成本比 1.8x 低得多 —— **你的散文不一定会变慢** |
+| **热词表是英文 + 代码** | 「The drafter can never propose a token outside it, so other languages will accept fewer drafts and may run slower」 | 中文场景要重新选词表。他们测出 2.0% 生成 token 在集合外 |
+| **一台机器、32 prompt、greedy** | 统计力有限 | 你的结果可能不同 |
+
+**关键判断**：他们的散文变慢（-11.5%）是 **Vulkan 的 MoE kernel 每 token 派发一次**造成的。你走 HIP 且 §1.5 证明融合已做满 —— **这条 caveat 可能不适用于你**。
+
+但反过来说，**如果他们硬件上散文都 -11.5%，你的散文场景也要实测**，别假设一定赚。
+
+#### 2.0.4 自己造一个词表（脚本已给）
+
+作者提供 `hotvocab-transform.py`：
+
+```bash
+GGUF_PY=/path/to/llama.cpp/gguf-py python3 hotvocab-transform.py \
+  dspark-drafter-q8_0.gguf Inkling-2-Mini-Q8_0.gguf my-ids.json my-drafter.gguf
+```
+
+**他的选词方法**（可复制）：
+
+1. 用 Inkling 的 `tokenizer.json` 统计 token 频率，语料约 19 MB：Debian 文档、Python 标准库、llama.cpp 源码与文档、本地管理脚本、JSON 文件
+2. 加上英文词表（`/usr/share/dict/american-english`）里所有单 token 的词
+3. 加上全部控制 token
+
+**如果你做中文/中文代码混合场景**，应该用中文语料重新数。这是**低成本高收益**的定制点。
+
+`hot31k-ids.json` 里有那 31,740 个 id 的完整列表，可以直接看。
+
+#### 2.0.5 与 §3.4 shortlist head 的关系
+
+**这是同一个思路的两个实现**：
+
+| | nib 的 shortlist head | hot31k |
+|---|---|---|
+| 大小 | 32,834 token | 31,740 token |
+| 实现 | 自己写 kernel gather | 上游 `d2t` 机制 |
+| 可用性 | 需要移植 | **你的仓库已支持，直接用** |
+| 收益 | nib 未单独报告 | +6.3%（混合 prompt） |
+
+**所以 §3.4 的「shortlist head」可以从 P7 降级** —— 先用现成的 hot31k，如果有效再考虑自己优化。
+
+#### 2.0.6 验收标准
+
+```bash
+# 1. 下载 hot31k
+# 2. 在你的最优命令上只换 -md 指向它
+# 3. 看加载日志有没有 "DFlash using d2t mapping (draft_vocab_size = 31740)"
+# 4. 对比：code / 中文 / 散文 三类 prompt 各自的 tok/s 与接受率
+```
+
+**注意**：`n-max` 要重扫（作者在他们硬件上是 2 最优，你现在用 5）。降维后 draft 变便宜了，**最优宽度可能变大**。
+
 ### 2.1 `--spec-draft-sampling probabilistic` ⭐ 最高优先级
 
 **代码证据**（`common/common.h:354`）：
+
 
 ```cpp
 bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
@@ -1522,6 +1648,96 @@ lossless DSpark MTP + Vision 加载，**23.08 GiB 总 app VRAM**。
 - 从 safetensors header 自动检测格式
 - 两者都用 adaptive confidence-threshold drafting（1–7 draft tokens/round）、精确 target 验证 + 回滚、**任意温度下的无损拒绝采样**
 
+### 8.4 Drafter 生态全景（2026-12-01 搜索）
+
+HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
+
+#### 8.4.1 上游原始 drafter
+
+| 仓库 | 说明 | 下载 |
+|---|---|---|
+| **`incoai/Inkling-2-Mini-DFlash2`** | **DFlash2 官方原始**（safetensors） | 12,940 |
+| `thinkingmachines/Inkling-2-Mini` 的 `mtp.safetensors` | **DSpark 官方原始**（随模型发布） | — |
+
+**`incoai/splash`** 是 DFlash2 的作者（3,096★ 的 Apple Silicon 引擎）。
+
+#### 8.4.2 GGUF 格式（可直接进 llama.cpp）⭐ 最相关
+
+| 仓库 | 变体 | 说明 | 下载 |
+|---|---|---|---|
+| **`maternion/Inkling-2-Mini-DFlash2-GGUF`** | BF16 / Q4_K_M / Q5_K_M / Q6_K / Q8_0 | **DFlash2 五档量化**，`NOTES-local.md` 提到的就是这份 | **5,451** |
+| `ufrik/Inkling-2-Mini-Dflash2-GGUF` | 同上（疑似镜像） | | 1,631 |
+| `na0x2c6/Inkling-2-Mini-DFlash2-GGUF` | — | | 1,208 |
+| `ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF` | Q8_0 单档 | | 485 |
+| `gufo-org/Inkling-2-Mini-DFlash2-GGUF` | — | | 471 |
+| **`cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF`** | Q8_0，**降维 31,740 词表** | **§2.0 的主角** | 481 |
+| `Ninnix96/Inkling-2-Mini-DSpark-GGUF` | Q8_0，333M | 全词表 DSpark | 1,246 |
+| `z-uo/Inkling-2-Mini-GGUF-DSpark` | Q2_K / Q3_K / Q4_K_M | 低比特 DSpark | 407 |
+| `magnitudedev/Inkling-2-Mini-DFlash2-GGUF` | — | | 154 |
+
+**注意**：`NOTES-local.md` 用的是 `dspark-Inkling-2-Mini-Q8_0_Old.gguf`（421 MB），**那是旧的**。现在有：
+- 全词表 Q8_0（Ninnix96，333M）
+- 降维 Q8_0（cubiculum hot31k）
+- DFlash2 五档（maternion）
+
+#### 8.4.3 训练/蒸馏的 drafter（实验性）
+
+| 仓库 | 说明 | 下载 |
+|---|---|---|
+| **`shaunparimoo/inkling2-lilicorr-coding`** | **LiLiCorr**：DFlash + 2 层 correlator，**专门为 coding 训练**。6 个 Colab notebook，完整训练流水线，A/B/C 三组对照（AR / DSpark / LiLiCorr） | 0★ |
+| `minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter` | 2DSD + varloop 实验 | 6 |
+| `minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter` | 同上 | 333 |
+| `minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter` | 同上 | 6 |
+| `archmag3/Inkling-2-Mini-DSpark-drafter-selfdistill` | 自蒸馏 | 0 |
+| `Siddartha10/Inkling-2-Mini-AngelSpec-DSpark` | AngelSpec 变体 | 208 |
+| `rafax/spec-dec-train`（GitHub） | DSpark drafter 蒸馏实验（MLX） | — |
+
+**`shaunparimoo/inkling2-lilicorr-coding` 值得细看**：它是唯一**有完整训练方法论**的。
+
+锁定参数：
+- `dflash_block_size = 8`（k=7），与 DSpark 严格 1:1 对齐
+- 训练数据：`nvidia/OpenCodeReasoning-2`（python + cpp split，CC-BY-4.0，从 TACO/APPS/CodeContests/CodeForces 水化，按 problem ID 去重）
+- 数值契约：FP32 **soft-cap-before-mask**，`lm_head(h).float()` → `30.0 * tanh(x / 30.0)` → `x[..., 200058:] = -inf`
+- 硬件：CPU High-RAM 做数据 + RTX PRO 6000 Blackwell 做服务/trace + H100 做训练
+- 里程碑：Gate 2（25K traces × 2 epochs，~39.8h GPU）后决定是否做 Gate 3（100K traces）
+
+**对你**：训练需要 H100 级别资源，**不建议自己训**。但如果他们放出权重，可以试。
+
+#### 8.4.4 其他格式
+
+| 仓库 | 格式 | 说明 |
+|---|---|---|
+| `Maxrio/Inkling-2-Mini-DFlash2-FP8` | FP8 | 88 下载 |
+| `r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3` | EXL3 4bpw | 44 |
+| `urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound` | W4A16 | 60 |
+| `voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR` | INT8 PTQR | 53 |
+| `cambash23/Inkling-2-Mini-DFlash2-Global-L13` | 变体 | 315 |
+| `inference-optimization/thinkingmachines-Inkling-speculator.dflash` | 原生 | 87 |
+
+**EXL3/W4A16/INT8 这些格式 llama.cpp 不吃**，只有 GGUF 能用。
+
+#### 8.4.5 MTPLX（Apple Silicon 专用，2873★）
+
+`youssofal/MTPLX`：https://github.com/youssofal/MTPLX
+
+> The fastest way to run Inkling 2 Mini, Qwen 3.8 and Ternary Bonsai 2 27B on a Mac: Inkling 2 Mini at up to 128...
+
+MTP-head speculative decoding，手写 Metal kernel，声称 128.8 tok/s。**仅 Apple Silicon**，对你无直接价值，但它的 MTP head 思路可参考。
+
+HF 上有多个 MTPLX 权重：`Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed`（2,711 下载）、`Optimized-Quality`（2,785）、`Bare-Speed`（1,953）。
+
+#### 8.4.6 结论：你现在该用哪个
+
+| 场景 | 推荐 | 理由 |
+|---|---|---|
+| **先试最省事的** | `cubiculum/...-hot31k-GGUF` | 仓库已支持 `d2t`，只换 `-md`，+6.3% |
+| 要全词表（多语言） | `Ninnix96/...-DSpark-GGUF`（333M） | 全 200K 词表，不牺牲覆盖 |
+| **切 DFlash2** | `maternion/...-DFlash2-GGUF` 的 Q8_0 | 你笔记里那个 155–168 用的就是它 |
+| DFlash2 省显存 | 同上，Q4_K_M / Q5_K_M | 五档可选 |
+| 中文/代码专用 | **自造**（§2.0.4 的脚本） | 用中文语料重数 token 频率 |
+
+**不要用**：EXL3 / FP8 / W4A16 / INT8 格式（llama.cpp 不支持）、MTPLX（Apple only）、LiLiCorr（需自己训练）。
+
 ---
 
 ## 9. 三份社区方案深度对比
@@ -1874,6 +2090,18 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 ## 10. 行动清单
 
 按「成本 × 收益」排序，每步都有明确的验收标准。
+
+### 第 -1 步：换 hot31k drafter（30 分钟）⭐ 最省事
+
+```bash
+# 下载 https://huggingface.co/cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF
+# 只改 -md 指向它，其余不动
+# 看日志有没有 "DFlash using d2t mapping (draft_vocab_size = 31740)"
+# 验收：code / 中文 / 散文 三类各自 tok/s 与接受率 vs 现在的 136.39
+# 注意：n-max 要重扫（降维后 draft 变便宜，最优宽度可能变大）
+```
+
+详见 §2.0。
 
 ### 第 0 步：加一个参数（10 分钟）⭐ 先做这个
 
