@@ -959,12 +959,38 @@ the 126 ms is the group's own cost rather than a misattribution.
 It is still the strangest number in the table: 20,000 elements through eight element-wise nodes, and the router matmul
 that produces its input (`MUL_MAT f32 k2304 n128`) takes 118.5 us where this takes 2,631.8.
 
-The kernel is `ink2_topk_rank_cuda<128>` (`topk-moe.cu:389`), launched as 1,536/8 = 192 blocks of 8 x 128 threads
-(`TOPK_MOE_ROWS_PER_BLOCK` is 8). Each thread ranks its expert against the whole 128-wide row in shared memory, so the
-work is 128 comparisons per token, 196,608 in total. On 48 CUs that is four waves of a kernel that does almost nothing,
-and 2.6 ms for it does not follow from the arithmetic. Two things are worth testing next: whether `ggml_cuda_pdl_sync`
-and `ggml_cuda_pdl_lc` in that kernel make it wait on its predecessor on this runtime, and whether `expf` without a
-fast-math flag is the cost. Both are one-line experiments; neither has been run.
+The kernel is `ink2_topk_rank_cuda<128>` (`topk-moe.cu:389`), and its shape is confirmed at run time by
+`INKLING2_TOPK_DBG=1`: `n_rows 1536 grid 192 block 128 8 used 8`, exactly what the code implies.
+
+**That kernel in isolation takes 27 us, not 2,681.** `scripts/inkling2-amd/topk_cost.cpp` reproduces it byte for byte
+(same grid, same block, same rank loop, real random logits so the `ids` scatter is exercised) and reads 26.9 us a
+launch. So 98 % of the 2,681 us that the trace attributes to this key is not that kernel.
+
+The numbers that pin it down: `GGML_CUDA_INK2_TRACE_GRAPH=2` reports `128,695 us / 2,681.15 each` for 48 calls, while
+`GGML_CUDA_INK2_TRACE_STAMP=1` on the same graph reports a **median delta of 41.6 us** and a largest of 3,076 us. Both
+are consistent: 48 slow deltas among 2,263 do not move the median. So every one of the 48 router launches carries a
+delta of about 2.7 ms, and the kernel inside it accounts for 27 us.
+
+**Ruled out so far**: the kernel itself (27 us measured), `expf` (a microbenchmark puts the sigmoid at 0.8 us per 1,000
+threads, and the fast path only saves 32 % of a sub-millisecond figure), PDL (`ggml_cuda_pdl_sync` compiles to nothing
+outside Hopper), the fusion (`GGML_CUDA_INK2_ROUTER=0` leaves the 126 ms in place and adds exactly 48 launches), and
+host queueing (a pp8192 graph shows the same 2,681 us as a pp32768 one).
+
+**Settled: it is GPU idle, not the kernel.** Two events around the launch inside `ggml_cuda_op_topk_moe`
+(`INKLING2_TOPK_EVT=1`, reverted) read 115.1 / 23.6 / 48.1 / 20.5 / 159.1 us on consecutive calls, the same order as
+the 27 us of the standalone benchmark. The kernel is cheap; the 2,681 us that the trace books against its launch is
+waiting.
+
+That makes this item a property of the tracer, not of the model: a delta can only see that a launch took 2.7 ms, not
+whether the time was spent running or waiting, and on this runtime a wait inside the gap is indistinguishable from work.
+So the honest reading of the profile is that **the table ranks launches, not work**, and the two entries that survive a
+cross-check are the ones where a standalone measurement agreed: `CONT` (its bytes and its rate match) and the
+attention ops (their per-key cost is in line). `FUSED SIGMOID x8` does not survive it.
+
+**The open question is now a different one**: 48 waits of about 2.7 ms each is 126 ms of the 752 ms graph, and whatever
+the GPU is waiting for is worth 17 %. Since the events show the kernel is fast, the wait is in front of the launch, so
+the next measurement is on the op before it (`MUL_MAT f32 k2304 n128`, the router matmul, booked at 118.5 us) or on
+the MoE expert product that feeds the whole layer. Neither has been instrumented with events yet.
 
 ## What did not help
 
