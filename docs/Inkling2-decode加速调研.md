@@ -1118,6 +1118,43 @@ A 组三项（`NOTES-local.md`）：
 
 **不值得整体移植。** 理由五条：
 
+#### 4.0.0 nib 是「零框架」—— 完全从零写的，不是改 llama.cpp
+
+**先澄清一个常见误解**：nib 和 llama.cpp 没有代码关系。
+
+README 第 7 行：
+
+> **native, zero-framework C++17 / AMD RDNA3 & RDNA4 HIP inference engine** ... **built from scratch**
+
+| 项 | nib | llama.cpp |
+|---|---|---|
+| 框架依赖 | **零**（"zero-framework"） | ggml |
+| 代码组织 | `engine.cpp`(184KB) + `server.cpp`(205KB) + 18 个 `.hip` | 通用框架 + 模型图 |
+| 权重加载 | 自己 mmap + GPU 重排成 SoA | ggml tensor 系统 |
+| KV cache | 自己实现（Quest page 分区） | ggml cache |
+| 调度 | 自己实现（multi-slot） | llama-server |
+| HTTP 服务 | 自己写（"Zero-dependency C++ HTTP/SSE server"） | httplib |
+| Web UI | 内嵌 SPA | 无 |
+| 上游关系 | **无**（个人项目） | ggml-org |
+
+**命令行长得像，但底层完全无关**：
+
+```bash
+# nib
+./build/nib serve -m ... --mtp ... --slots 4
+
+# llama.cpp
+llama-server -m ... -md ... -np 4
+```
+
+**这解释了它为什么快**：
+
+- 288-452 个 kernel 是**为这一个模型手写的**，没有通用性开销
+- 静态 HIP graph 把整个 decode 串起来
+- 可以为 Inkling 2 的 48 次层访问做专门优化（ggml 要考虑所有模型）
+
+**代价**：只支持 Inkling 2 Mini、只支持 RDNA3/RDNA4、只在 Linux 上。
+
 #### 4.0.1 规模对不上
 
 nib 的 kernel 层是 18 个 `.hip` 文件，约 **1.5 MB** HIP 代码：
@@ -1879,6 +1916,31 @@ lossless DSpark MTP + Vision 加载，**23.08 GiB 总 app VRAM**。
 
 - `--mtp models/mtp.safetensors`：3 层 **DSpark** drafter，带 32,834-token shortlist head，`~687 MiB` VRAM
 - `--mtp models/dflash2`：5 层 **DFlash 2** 并行 block drafter，带 dynamic 2-tap convolutions、bidirectional SWA-2048、Candidate Path Selector，`~549 MiB` VRAM
+
+**nib 支持两种 drafter，但官方推荐配置按显存分**：
+
+| GPU | 推荐 drafter | 显存 |
+|---|---|---|
+| 24–48 GB（7900 XTX ← 本机同款） | `mtp.safetensors`（**DSpark**） | 687 MiB |
+| 20 GB（7900 XT） | `mtp.safetensors`（**DSpark**） | 687 MiB |
+| 16 GB RDNA4（9070 XT） | `models/dflash2`（**DFlash2**） | **549 MiB** |
+
+**为什么大卡用 DSpark**（README 未明说，推断）：
+
+1. **显存**：DFlash2 省 138 MiB。16 GB 卡要用 GSQ-RCO 2-3bit 才塞得下 262K KV，每 MB 都重要；24 GB 卡无所谓
+2. **保守性**：DSpark 是官方随模型发布的（`mtp.safetensors`），DFlash2 是第三方（`incoai/Inkling-2-Mini-DFlash2`）。默认用官方更稳
+3. **shortlist 优势**：nib 的 DSpark 带 32,834-token shortlist head，draft 步更便宜
+
+**但 `NOTES-local.md` 的实测反过来 —— DFlash2 在本机（同款 7900 XTX）赢 8/9 格**：
+
+| context | DSpark | DFlash2 |
+|---|---|---|
+| 65536 @2k | 88.9 | **111.6** |
+| 65536 @30k | 88.5 | **94.7** |
+| 131072 @100k | 59.0 | **77.5** |
+| 262144 @170k | 47.1 | **60.8** |
+
+**结论**：nib 的推荐配置是「显存 + 保守」的权衡，不是「最快」的选择。**在本机上 DFlash2 更快**，nib 的选择不能直接套用。
 - 从 safetensors header 自动检测格式
 - 两者都用 adaptive confidence-threshold drafting（1–7 draft tokens/round）、精确 target 验证 + 回滚、**任意温度下的无损拒绝采样**
 
