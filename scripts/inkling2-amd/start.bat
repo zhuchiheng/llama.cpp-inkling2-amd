@@ -24,6 +24,16 @@ rem         set INK_MODEL, INK_DRAFT, INK_MMPROJ before start.bat to use other f
 rem         set INK_NO_VISION=1        start without the vision encoder (frees about 0.33 GB)
 rem         set INK_UB=1024             another target ubatch (1536 is the default; 1024 reads prompts faster)
 rem         set INK_SPEC=ngram           no drafter at all: n-gram drafting, measured +7.9 % on a mixed set (see below)
+rem         set INK_TEMP=1.0             the temperature the model recommends; 0.6 is measured 20 % faster here
+rem
+rem Temperature, measured on 2026-12-01 on the same three prompts (code / prose / Chinese, 256 tokens each), DFlash2:
+rem   --temp 1.0   82.2 / 67.4 / 63.8 tok/s, 36.3 % of the drafts accepted
+rem   --temp 0.8   86.8 / 76.7 / 68.8,      38.9 %                     total +8.9 %
+rem   --temp 0.6  102.0 / 82.9 / 72.3,      52.1 %                     total +20.5 %
+rem A lower temperature makes the draft easier to guess, so the acceptance rises for free; what makes this a real gain
+rem rather than a degenerate one is that the reasoning length does not shrink (916 characters at 1.0 against 1,044 at
+rem 0.6 on a prose task) and the two answers are both correct. 0.6 is the default below; INK_TEMP=1.0 restores the value
+rem the model card recommends.
 rem
 rem Speculation, measured on 2026-11-30 on three short prompts (code / prose / Chinese, 256 tokens each), one knob at a
 rem time, same binary:
@@ -61,6 +71,8 @@ rem A client that asks for 1 token (a liveness probe) would have its answer cut 
 set "LLAMA_SERVER_MIN_MAX_TOKENS=2048"
 rem Prompt-reading batch, see the header: 1536 is the measured best on both sides.
 if not defined INK_UB set "INK_UB=1536"
+rem Temperature: 0.6 is measured 20 % faster than the 1.0 the model card recommends, with no loss in the answers checked.
+if not defined INK_TEMP set "INK_TEMP=0.6"
 
 if defined INK_MODEL (set "MODEL=%INK_MODEL%") else (set "MODEL=D:\software\llama_cpp\model\inkling2\Inkling-2-Mini-UD-Q4_K_XL-old.gguf")
 if defined INK_DRAFT (set "DRAFT=%INK_DRAFT%") else (set "DRAFT=D:\software\llama_cpp\model\inkling2\dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf")
@@ -120,7 +132,7 @@ echo starting llama-server -- context %CTX%, port %PORT%, KV %KVT%
 rem INK_SPEC=ngram drops the drafter for n-gram drafting (see the header); anything else keeps DFlash2.
 set SPEC=-md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU%
 if /i "%INK_SPEC%"=="ngram" set "SPEC=--spec-type ngram-mod --spec-ngram-mod-n-min 0 --spec-ngram-mod-n-max 8"
-start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" %SPEC% %MMARG% --backend-sampling --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
+start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" %SPEC% %MMARG% --backend-sampling --temp %INK_TEMP% --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
 
 rem The weights are 16.4 GiB and the drafter 384 MiB: a cold start needs about 30-60 s, so wait up to 240 s.
 set /a TRIES=0
