@@ -32,8 +32,11 @@ rem   --temp 0.8   86.8 / 76.7 / 68.8,      38.9 %                     total +8.
 rem   --temp 0.6  102.0 / 82.9 / 72.3,      52.1 %                     total +20.5 %
 rem A lower temperature makes the draft easier to guess, so the acceptance rises for free; what makes this a real gain
 rem rather than a degenerate one is that the reasoning length does not shrink (916 characters at 1.0 against 1,044 at
-rem 0.6 on a prose task) and the two answers are both correct. 0.6 is the default below; INK_TEMP=1.0 restores the value
-rem the model card recommends.
+rem 0.6 on a prose task) and the two answers are both correct.
+rem
+rem Across context tiers the gain fades with depth: 65536 reads 88.4 -> 102.1 tok/s at ~2k (+15.5 %) and 87.5 -> 98.4 at
+rem ~30k (+12.5 %), 131072 80.8 -> 88.6 at ~30k (+9.7 %), and at 262144 the spread of three repeats (12 to 17 %) is
+rem wider than the difference. 0.6 is the default below; INK_TEMP=1.0 restores the value the model card recommends.
 rem
 rem Speculation, measured on 2026-11-30 on three short prompts (code / prose / Chinese, 256 tokens each), one knob at a
 rem time, same binary:
