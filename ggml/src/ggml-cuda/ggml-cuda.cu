@@ -7058,6 +7058,8 @@ static void ggml_cuda_ink2_trace(const ggml_cgraph * cgraph, const int i, const 
             // the far op of a full layer reads the whole cache, the local one only the window ring
             key += std::string(ggml_flash_attn_ext_banded_get_far(node) ? " far" : " local") +
                 " q " + std::to_string(node->src[0]->ne[1]);
+        } else {
+            key += " stock"; // GGML_OP_FLASH_ATTN_EXT: the stock kernel, not the banded one
         }
     }
     hist[key]++;
