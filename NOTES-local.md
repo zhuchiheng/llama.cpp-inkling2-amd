@@ -870,6 +870,28 @@ per workload, which is why `start.bat` keeps DFlash2 as the default and offers `
 Both branches of `start.bat` were smoke-tested: the DFlash2 line serves (health 200) and the ngram line serves without
 loading a drafter at all.
 
+### The 1,033 CONT copies are already at peak bandwidth, and the earlier 456 GB/s was my arithmetic (2026-12-01)
+
+The main prefill graph of a 32,768-token prompt spends 142.7 ms, 18.2 % of itself, in 1,033 `CONT` calls of 138.1 us
+each. They looked like the largest single waste left, on the strength of a 456 GB/s figure. That figure was wrong.
+
+`GGML_CUDA_INK2_CPY_DBG=1` (`f5f5a41`) shows the shape: `ne 1025 12 1536` with `nb01 = 4100` and `nb02 = 98400`, i.e. a
+view of `[1025, 24, 1536]` taking the first 12 of 24 rows. **The copy moves 18,432 rows of 4,100 bytes, so 75.6 MB in
+and 75.6 MB out, 151 MB per call.** 151 MB in 138.1 us is **1,094 GB/s**, which is at or above the card's measured
+streaming rate, not at 57 % of it. The 456 GB/s came from counting the tensor once instead of counting read plus write of
+the right row count.
+
+So the copies are not a target, and the two attempts to speed them up were wasted work: a row-vectorised kernel
+(`cpy_scalar_rows`, one thread per 16 bytes of a row, `GGML_CUDA_INK2_CPY_ROWS=0` to disable) verified bit-exact by
+perplexity (3.2735 either way) and measured **no change at all**, in the op (138.97 against 138.10 us) or end to end
+(2,883 / 2,898 against 2,903 / 2,898 tok/s at 32,768). Both are reverted.
+
+Two things worth keeping. The copies go through `cudaMemcpy2DAsync` (`cpy.cu:499`), not the scalar kernel, because
+`ggml_cuda_cpy_as_memcpy_2d` accepts the shape: the contiguous prefix stops at `d = 2` and `ne[3] == 1`. That is why
+three separate diagnostics inside `ggml_cpy_scalar_cuda` printed nothing. And the lesson is the same one that caught the
+dequantization false positive: check the arithmetic of a rate before believing it, because a rate built on the wrong
+byte count invents a target that does not exist.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
