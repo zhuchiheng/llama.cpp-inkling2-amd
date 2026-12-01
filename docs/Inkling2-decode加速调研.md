@@ -2735,6 +2735,190 @@ static_assert(kv_q4_page_bytes == 1179648u && (kv_q4_page_bytes % 4096) == 0);
 
 **但真正的结论是**：**把带宽利用率从 17% 提到 80%+，比在 17% 上调 KV 量化有价值得多。**
 
+#### 8.3e.8 Arcan 用的什么模型 + 一个必须知道的兼容性问题
+
+##### 主力模型
+
+`Inkling-2-Mini-NVFP4-All.gguf`
+
+| 项 | 值 |
+|---|---|
+| 大小 | **14.52 GiB**（15,589,536,192 B） |
+| SHA-256 | `f661c5b22e4a295fee14ebd0147e7c3a1593a94c7757f6bf7a3029d07ef5636f` |
+| MoE 格式 | L0–23 **全 NVFP4** |
+| 其他 | Q8_0 的 attention / embedding / LM head |
+| KLD vs Q8_0 | **0.00529** |
+| Top-1 一致 | 96.98% |
+
+**来源：`degenmeowster/Inkling-2-Mini-Nib-Pack`**（2,781 下载，2026-11-26）——**就是 nib 用的那个包**。
+
+##### ⚠ 关键：llama.cpp 加载不了这些模型
+
+Pack 的兼容性说明：
+
+> All three GGUFs use `GGML_TYPE_NVFP4` (40) with companion `F32` `scale2` tensors (`blk.{i}.ffn_*_exps.scale`) designed for **Nib**'s custom AMD RDNA3/RDNA4 HIP kernels. **Standard upstream llama.cpp does not consume the companion `scale2` tensors out of the box.**
+
+**这意味着「在 llama.cpp 上复现 Arcan 的 158.94」这件事做不了** —— 模型都加载不对。
+
+##### Arcan 测的 5 个量化
+
+| 变体 | 大小 | MoE 格式 | 来源 | 可用性 |
+|---|---:|---|---|---|
+| **NVFP4-All** | 14.52 GiB | 全 NVFP4 | Nib-Pack | 仅 nib / Arcan |
+| NVFP4-23 | 14.99 GiB | L0-22 NVFP4 + L23 Q8_0 | Nib-Pack | 仅 nib / Arcan |
+| **UD-Q4_K_M** | 15.47 GiB | NVFP4+Q5_K / NVFP4+Q8_0 | **Unsloth** | llama.cpp ✓ |
+| NVFP4（= Mixed） | 16.42 GiB | L0-19 NVFP4 + L20-23 Q8_0 | Nib-Pack | 仅 nib / Arcan |
+| IQ4_NL | 16.42 GiB | IQ4_NL + Q8_0 | **ggml-org** | llama.cpp ✓ |
+
+##### 修正上一轮的口径：差距要拆成两部分
+
+§8.3e.4 直接比了「Arcan 158.94 vs 本机 89.4」，但**两者用的模型不同**：
+
+| | 模型 | 非投机 decode |
+|---|---:|---:|
+| Arcan | 14.52 GiB（NVFP4-All） | **158.94 tok/s**（6.29 ms） |
+| 本机 | 16.42 GiB（UD-Q4_K_XL） | **89.4 tok/s**（11.19 ms） |
+
+**拆解**：
+
+```
+总差距      = 11.19 / 6.29 = 1.78×（快 78%）
+模型大小    = 16.42 / 14.52 = 1.13×（Arcan 少读 13%）
+内核效率    = 1.78 / 1.13 = 1.58×（快 58%）
+```
+
+**所以 78% 里约 13% 来自更小的模型，58% 来自 kernel 效率。**
+
+**kernel 仍是主因，但不是全部。** 上一轮没做这个区分，这里修正。
+
+##### 最干净的交叉验证方法
+
+想在自己的 llama.cpp 上验证 kernel 差距，**要用两边都能加载的模型**：
+
+**用 `ggml-org` 的 `IQ4_NL`（16.42 GiB）** —— Arcan 测过它 **150.68 tok/s 非投机**，llama.cpp 也能加载。同一模型、同一张卡，比 89.4 vs 150.68 才是纯 kernel 差距。
+
+##### 质量上的一个反直觉事实
+
+| 模型 | 大小 | KLD vs Q8_0 |
+|---|---:|---:|
+| Nib-Pack NVFP4-All | 14.52 GiB | **0.00529** |
+| Nib-Pack NVFP4-Mixed | 16.42 GiB | 0.0033 |
+| ggml-org IQ4_NL | 16.42 GiB | 0.0095 |
+| **本机 UD-Q4_K_XL** | **16.42 GiB** | **0.0107** |
+
+**同样 16.42 GiB，Nib-Pack 的 KLD 比 UD-Q4_K_XL 低 3 倍。** 代价是只能用 nib / Arcan 加载。
+
+#### 8.3e.9 Nib-Pack 和标准 GGUF 的差别：只多一个张量
+
+##### 标准部分（完全一致）
+
+**`GGML_TYPE_NVFP4 = 40` 在本仓库就是标准类型**（`ggml/include/ggml.h:259`）：
+
+```c
+GGML_TYPE_NVFP4 = 40, // NVFP4 (4 blocks, E4M3 scale)
+```
+
+**块结构也和 nib 完全一样**（`ggml/src/ggml-common.h:236-242`）：
+
+```c
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16  // sub-block size for per-group scales
+typedef struct {
+    uint8_t d[QK_NVFP4/QK_NVFP4_SUB]; // UE4M3 scales (4 bytes, one per 16-element sub-block)
+    uint8_t qs[QK_NVFP4/2];           // packed 4-bit E2M1 values (32 bytes)
+} block_nvfp4;                        // 36 B / 64 weights
+```
+
+nib 的 loader 注释（`src/repack_soa.hip:13`）：
+
+```
+//   NVFP4: block_nvfp4 { uint8_t d[4]; uint8_t qs[32]; } (36 B / 64 weights)
+```
+
+**逐字节相同。**
+
+##### 唯一区别：多两个 F32 张量
+
+nib 的 loader（`src/gguf_loader.cpp:999-1029`）额外要求：
+
+```cpp
+const TensorInfo & tgu_s = require(tensors, p + "ffn_gate_up_exps.scale");
+const TensorInfo & tdn_s = require(tensors, p + "ffn_down_exps.scale");
+// 形状检查：[N_EXPERT] = [128]
+hipMemcpyAsync(L.gate_up_nvfp4.scale2, tgu_s.data, N_EXPERT * sizeof(float), ...);
+```
+
+**所以每层多两个张量**：
+
+| 张量名 | 类型 | 形状 | 含义 |
+|---|---|---|---|
+| `blk.{i}.ffn_gate_up_exps.scale` | F32 | `[128]` | 每个专家一个二级缩放 |
+| `blk.{i}.ffn_down_exps.scale` | F32 | `[128]` | 同上 |
+
+##### 反量化公式（两级缩放）
+
+`src/repack_soa.hip:351`：
+
+```cpp
+const float w_raw_scale = ue4m3_to_f32(rb[s]) * s2;
+```
+
+完整形式：
+
+```
+w = ue4m3_to_f32(block_scale) × scale2[expert] × e2m1_value(q)
+      └── 每 16 权重一个 ──┘   └── 每专家一个 ──┘
+```
+
+`ue4m3_to_f32` 的约定（`repack_soa.hip:242-260`）：
+
+```cpp
+// Mirrors ggml_ue4m3_to_fp32: returns raw * 0.5f for the NVFP4 convention.
+```
+
+##### 为什么加 scale2
+
+MoE 有 128 个专家，**每个专家的权重幅度可能差几倍**。块级 UE4M3 只有约 ±224 的动态范围（×0.5 约定后）—— 如果某个专家整体幅度很小，4-bit 码值用不满，精度浪费。
+
+**专家级 scale2 先把整体幅度归一化掉**，让块级 4-bit 能用满。
+
+##### 三个格式的对照
+
+| | 标准 `Q4_0` | 标准 `NVFP4`(40) | **Nib-Pack NVFP4** |
+|---|---|---|---|
+| 块大小 | 32 权重 | 64 权重 | 64 权重 |
+| 每块字节 | 18 B | 36 B | 36 B |
+| 每权重 | 0.5625 B | 0.5625 B | 0.5625 B |
+| scale 类型 | FP16 × 1 | **UE4M3 × 4** | UE4M3 × 4 |
+| scale 粒度 | 32 权重 | **16 权重** | 16 权重 |
+| **第二级 scale** | ❌ | ❌ | **✅ 每专家 FP32** |
+| llama.cpp 兼容 | ✅ | ✅ | **❌** |
+
+**注意**：NVFP4 和 Q4_0 的**每权重字节数完全一样**（0.5625 B）。NVFP4 的优势不在更小，而在 **scale 更细（16 vs 32）+ 更好的动态范围（UE4M3 vs FP16 的指数宽）**。
+
+##### ⚠ 在 llama.cpp 上加载会发生什么
+
+| 步骤 | 结果 |
+|---|---|
+| 读 `ffn_gate_up_exps.weight`（type 40） | ✅ 能读 |
+| 读 `ffn_gate_up_exps.scale`（F32 `[128]`） | ⚠️ llama.cpp 不认识这个额外张量 —— 忽略或当普通 F32 加载 |
+| 反量化 | ❌ **少了 `× scale2[expert]` 这一项** |
+| 后果 | **每个专家的权重整体偏一个常数因子** |
+
+**这不是「质量略降」，而是输出错误。**（未实测，但从公式看是必然的。）
+
+**所以 Nib-Pack 的三个 GGUF 在本仓库里不可用** —— 想用要么 nib、要么 Arcan，要么自己给 llama.cpp 加 scale2 支持。
+
+##### 如果想让 llama.cpp 支持，改动量
+
+| 项 | 工作量 |
+|---|---|
+| GGUF 加载时读 `blk.*.ffn_*_exps.scale` | 低（额外张量） |
+| NVFP4 dequant 内核加一个 per-expert 乘数 | 中（要改 MoE 的 dequant 路径） |
+| MoE GEMV/WMMA 内核传入 scale2 指针 | 中 |
+
+**难度不大**，但需要动 ggml 的 NVFP4 反量化路径，且要保证 bit-exact 验证（nib 有 `verify_nvfp4_repack` 可参考）。
+
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
 HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
