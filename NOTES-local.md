@@ -1043,6 +1043,32 @@ curl -L -o hot31k.gguf https://hf-mirror.com/cubiculum/Inkling-2-Mini-DSpark-hot
 
 if a compatible export appears.
 
+## The verify batch does not build extra transposes (2026-12-01, ninth experiment)
+
+The research document's step 5 suspects `mix_rows` of falling back to a non-fused path in a verify batch, building one
+transposed copy of the depth-mix output per query row (`src/models/inkling2.cpp:540`, `ggml_cont(ggml_permute(...))`), and
+asks for the `CONT` count of a decode graph against a verify graph.
+
+Measured, with `GGML_CUDA_INK2_TRACE=1`:
+
+| graph | launches | CONT |
+|---|---:|---:|
+| decode, n_tokens = 1 (`llama-bench -p 0 -n 32`) | 1,277 | **1** |
+| verify, n_tokens = 1 + drafts (`llama-server` with DFlash2, acceptance 72 %, mean len 4.60) | 1,216 | **0** |
+
+**The verify graph has fewer, not more.** The decode step's single `CONT` is the one `mix_rows` does make for a single
+token (`inkling2.cpp:545`, `n_tokens == 1 ? v : ggml_cont(ctx0, v)`), and the verify path does not repeat it per row. So
+the step-5 hypothesis does not hold and there is nothing to fix there.
+
+Two side observations from the same runs. The verify graph has 1,216 launches against 1,277 for a decode step, i.e. a
+verify step of 6 tokens is *cheaper in launches* than one token, which is what makes speculative decoding pay here. And
+the verify graph's attention is `FLASH_ATTN_EXT f16 kv 256 plain`, 48 calls: at this context the cache is 256 cells, so
+the ring is trivial and the banded kernel is not involved.
+
+**Method note**: a server never prints the `GGML_CUDA_INK2_TRACE=1` histogram on its own (it is an exit handler and the
+server is killed), and `GGML_CUDA_INK2_TRACE_AT` only fires for the `=3` path. What works is `GGML_CUDA_INK2_TRACE=1`
+together with `GGML_CUDA_INK2_TRACE_AT=3`: the trace prints when the fourth graph starts, which a server reaches.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
