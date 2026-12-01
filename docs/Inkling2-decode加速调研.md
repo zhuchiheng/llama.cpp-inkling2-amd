@@ -1153,7 +1153,60 @@ llama-server -m ... -md ... -np 4
 - 静态 HIP graph 把整个 decode 串起来
 - 可以为 Inkling 2 的 48 次层访问做专门优化（ggml 要考虑所有模型）
 
-**代价**：只支持 Inkling 2 Mini、只支持 RDNA3/RDNA4、只在 Linux 上。
+**代价**：只支持 Inkling 2 Mini、只支持 RDNA3/RDNA4、**只在 Linux 上**（详见 §4.0.0b）。
+
+#### 4.0.0b nib 的操作系统支持 —— 只有 Linux
+
+**官方 Prerequisites 明写**（README §Building）：
+
+> - **Linux x86_64** with AMD ROCm (`hipcc`, `amdhip64`, `llvm-objcopy`, `clang-offload-bundler`, `llvm-readobj`)
+
+**代码里没有任何 Windows 分支**（四个核心源文件，`_WIN32` 判断全部 0 处）：
+
+| 文件 | POSIX 依赖 | Windows 判断 |
+|---|---|---|
+| `engine.cpp` | 0 | **0** |
+| `server.cpp` | 3 | **0** |
+| `dspark_mtp.cpp` | 3 | **0** |
+| `gguf_loader.cpp` | 2 | **0** |
+
+具体依赖：
+
+```cpp
+// server.cpp
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// dspark_mtp.cpp
+#include <sys/mman.h>
+#include <unistd.h>
+::readlink("/proc/self/exe", ...)     // ← Windows 没有
+
+// gguf_loader.cpp
+#include <sys/mman.h>                  // ← Windows 没有
+#include <unistd.h>
+```
+
+**唯一提到 Windows 的地方是 WSL2**：
+
+> WSL2 WDDM: `-c 196608` or `--cpu-embd`
+
+意思是「在 WSL2 里跑时，因为 WDDM 显存管理限制，上下文要降到 196608 或开 `--cpu-embd`」。
+
+**旁证**：唯一那条 issue（来自 7900 XTX 用户）开头写「testing Nib on **Linux (not Windows)**, as asked on X」—— 说明作者在 X 上明确问过有没有 Windows 测试者。
+
+**WSL2 是否可行（未验证）**：
+
+| | 原生 Linux | WSL2 |
+|---|---|---|
+| 上下文 | 262,848 | **196,608**（WDDM 限制） |
+| 替代方案 | — | 开 `--cpu-embd` 省显存 |
+| 显存 | 完整 | WDDM 有额外开销 |
+| **eGPU（OCuLink）** | 支持 | **未知** ← 本机的额外风险 |
+
+本机是 **Windows + eGPU over OCuLink**，eGPU 在 WSL2 下的 ROCm 支持情况需要实测。
+
 
 #### 4.0.1 规模对不上
 
