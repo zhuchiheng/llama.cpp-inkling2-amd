@@ -4057,8 +4057,10 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 | 3 `p_split` 语义 | ✅ 已读代码 | **死参数**：只在 `n_parallel > 1` 的独立示例里生效，`llama-server` 不读 |
 | 10 block_size | ❌ 不可配置 | DSpark 路径 `dspark.cpp:86` 硬编码 `!= 8` 抛异常；DFlash2 代码不限制但文件是按 8 训的 |
 | 2 温度 | ✅ 有收益，随深度衰减 | 短 prompt **+20.5%**；全深度复测 65536 +12~15%、131072 +2~10%、262144 淹没在噪声里 |
+| 6 重算 A 组 | ❌ 不适用 | A 组是 RustingStrata（Rust/Vulkan）的分析，本仓库没有任何 Rust 代码 |
+| 12 理解 nib 141 | ✅ 已量化差距 | 我们 **1,277 launches** vs nib **288–452**（差 2.8–4.4 倍）；CONCAT 全家 202 次占 16% |
 >
-> 剩下 4 步（6 重算 A 组、9 量化对比、11 shortlist head、12 理解 nib 141）未做。
+> 剩下 2 步（9 量化对比、11 shortlist head）未做。
 > 另外 §0.0 的配置速览也已过期：默认是 DFlash2 / `-ub 1536`，不是 DSpark / `-ub 2048`。
 
 ### 第 -1 步：换 hot31k drafter（30 分钟）⭐ 最省事
@@ -4204,6 +4206,11 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 # 验收：给出新的每 step / 每 token 分解表
 ```
 
+> **2026-12-01 读代码：这一步不适用于 llama.cpp 路线。** A 组的对象是 RustingStrata（Rust + Vulkan）：
+> A1 引用 `src/inkling2/forward/device.rs:1137`、A3 引用 `src/vulkan/shaders/ink_moe_gemv.comp`，
+> 而本仓库里 `find . -name "*.rs"` 为空，没有任何 Rust 代码。那份分析属于 Strata 路线，重算它不会改变 llama.cpp 的任何东西。
+> llama.cpp 侧对应的度量已经在 §1.3（decode 逐 op）与 §1.8（prefill 逐图）里做过了。
+
 ### 第 7 步：`wo_ud` 字节数（1 小时）
 
 ```bash
@@ -4262,6 +4269,24 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 # 找哪些 op 还能融合
 # 参考 §4.3 SoA 重排、§4.4 零 spill
 ```
+
+> **2026-12-01 实测：我们的 decode 图是 1,277 launches，nib 是 288–452，差 2.8–4.4 倍。**
+> `GGML_CUDA_INK2_TRACE=1 llama-bench -p 0 -n 32` 数出来的构成，按「每层一次」归类：
+>
+> | op | 次数 | 折算每层 |
+> |---|---:|---:|
+> | FUSED CONCAT x6 / x7 / x10 | 88 + 62 + 52 = **202** | 4.2 |
+> | FUSED RMS_NORM x2 | 154 | 3.2 |
+> | GET_ROWS | 49 | 1.0 |
+> | MUL_MAT q8_0 k3072 n2304 | 48 | 1.0 |
+> | MUL_MAT f32 k2304 n128（router） | 48 | 1.0 |
+> | FUSED SIGMOID x8 / x2、FUSED SCALE x9、FUSED PAD x9、FUSED MUL x8 | 各 48 | 5.0 |
+>
+> **CONCAT 全家 202 次占 16%，是最大的单一类别**；它们已经各自融合到 6–10 个节点，但「每层 4.2 个融合组」
+> 这个结构本身还在。nib 作为零框架自建引擎没有 ggml 的通用图，能把每层压到 6–9 个 kernel（48×6–9 = 288–432）。
+> 所以差距不在「某个 op 没融合」，而在「每层有多少个独立的 op 类别」——要追平需要跨类别合并（比如把
+> CONCAT + RMS_NORM + router 这条链做成一个 kernel），不是继续加融合位。
+> 注：这条路的收益与 §4.6 的「非投机 89.4 → 141 需要 +58%」是同一件事，不是新发现。
 
 ---
 
