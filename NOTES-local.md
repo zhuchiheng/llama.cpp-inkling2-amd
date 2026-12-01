@@ -957,10 +957,14 @@ same 126.4 ms shows up under `FUSED SUM_ROWS x4`, and the launch count rises by 
 the 126 ms is the group's own cost rather than a misattribution.
 
 It is still the strangest number in the table: 20,000 elements through eight element-wise nodes, and the router matmul
-that produces its input (`MUL_MAT f32 k2304 n128`) takes 118.5 us where this takes 2,631.8. Either the fused kernel is
-launched with a grid sized for the wrong tensor, or the eight nodes are not actually fused and 8 launches of ~330 us
-each is what is being measured. That is the next thing to read, in `ggml_cuda_ink2_match_router_norm`
-(`ggml-cuda.cu:6245`) and its kernel.
+that produces its input (`MUL_MAT f32 k2304 n128`) takes 118.5 us where this takes 2,631.8.
+
+The kernel is `ink2_topk_rank_cuda<128>` (`topk-moe.cu:389`), launched as 1,536/8 = 192 blocks of 8 x 128 threads
+(`TOPK_MOE_ROWS_PER_BLOCK` is 8). Each thread ranks its expert against the whole 128-wide row in shared memory, so the
+work is 128 comparisons per token, 196,608 in total. On 48 CUs that is four waves of a kernel that does almost nothing,
+and 2.6 ms for it does not follow from the arithmetic. Two things are worth testing next: whether `ggml_cuda_pdl_sync`
+and `ggml_cuda_pdl_lc` in that kernel make it wait on its predecessor on this runtime, and whether `expf` without a
+fast-math flag is the cost. Both are one-line experiments; neither has been run.
 
 ## What did not help
 
