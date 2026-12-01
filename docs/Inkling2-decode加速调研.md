@@ -17,7 +17,7 @@
 - [1. 本机现状：钱花在哪](#1-本机现状钱花在哪)
 - [2. 立刻能试的（不改代码）](#2-立刻能试的不改代码)
 - [3. 需要改代码的](#3-需要改代码的)
-- [4. 基础 kernel 的隐藏空间](#4-基础-kernel-的隐藏空间)
+- [4. 基础 kernel 的隐藏空间](#4-基础-kernel-的隐藏空间)（含「移植 nib kernel 值不值得」）
 - [5. 接受率：跨方案的核心变量](#5-接受率跨方案的核心变量)
 - [6. 量化质量](#6-量化质量)
 - [7. 已封方向（不要重试）](#7-已封方向不要重试)
@@ -29,6 +29,22 @@
 ---
 
 ## 0. 结论摘要
+
+### 0.0 当前配置速览（读本文前先看这个）
+
+| 项 | 当前值 | 出处 |
+|---|---|---|
+| **投机类型** | **`--spec-type draft-dspark`**（不是 DFlash2） | `NOTES-local.md` §J10 |
+| drafter 文件 | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` | 同上 |
+| `n_max` | 5 | 同上 |
+| `-b` / `-ub` | 8192 / 2048 | 同上 |
+| 上下文 | `-c 32768 -np 1` | 同上 |
+| 温度 | 1.0 | 同上 |
+| 采样 | `--backend-sampling` | 同上 |
+| 权重 | `Inkling-2-Mini-UD-Q4_K_XL-mainline.gguf`（专家实际 NVFP4） | `NOTES-local.md` §"RustingStrata 待办" |
+| **成绩** | **136.39 tok/s**（接受率 66.2%），无投机 89.4，prefill 3266 | §J10 |
+
+**DFlash2 已实现但未设为默认。** 它在这张卡上更好（计数 prompt 155–168 vs 134–136），但需要显式切换 + `maternion/Inkling-2-Mini-DFlash2-GGUF` 的 drafter。详见 §5.1。
 
 ### 0.1 最重要的一条
 
@@ -317,7 +333,7 @@ if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
 
 **代价**：`speculative.cpp:1605` 显示 probabilistic 会强制 `all_outputs`，意味着**多算一些 logits**。这是需要实测权衡的点。
 
-**验收标准**：`--temp 1.0` 下接受率能否从 66.2% 提升。如果提到 75%+，按算术 136 → 155+；如果到 78.9%（DFlash2 现在的水平），直接到 160+。
+**验收标准**：`--temp 1.0` 下接受率能否从 66.2%（当前 DSpark 配置）提升。如果提到 75%+，按算术 136 → 155+；如果能到 78.9%（DFlash2 在计数 prompt 上的水平，见 §5.1），直接到 160+。
 
 ### 2.2 五种 ngram 逐个测（你只试过一种）
 
@@ -843,6 +859,89 @@ A 组三项（`NOTES-local.md`）：
 
 这是最容易被忽略的一条。
 
+### 4.0 先回答：移植 nib 的手写 kernel 值不值得？
+
+**不值得整体移植。** 理由五条：
+
+#### 4.0.1 规模对不上
+
+nib 的 kernel 层是 18 个 `.hip` 文件，约 **1.5 MB** HIP 代码：
+
+| 文件 | 大小 |
+|---|---|
+| `kernels_core.hip` | 159 KB |
+| `kernels_sparse_global.hip` | 126 KB |
+| `kernels_step7i_fused.hip` | 121 KB |
+| `kernels_decode_fused.hip` | 106 KB |
+| `kernels_fa_relbias.hip` | 98 KB |
+| `kernels_fa_decode_v2/v3/v4.hip` | 237 KB |
+| `kernels_step7h/7j.hip` | 156 KB |
+| `kernels_moe_v3.hip` + `moe_iq` | 146 KB |
+| `kernels_wmma_prefill.hip` | 62 KB |
+| `kernels_verify_batch.hip` | 58 KB |
+| `kernels_dspark/dflash2_mtp.hip` | 101 KB |
+| `kernels_gemv_soa.hip` | 54 KB |
+| `kernels_wmma_fp8_rdna4.hip` | 41 KB |
+
+外加 `engine.cpp`（184 KB）和 `server.cpp`（205 KB）—— **它是零框架的**，内存管理、KV cache、调度、张量布局全自己写。
+
+#### 4.0.2 收益来源不是单个 kernel（最关键）
+
+nib 非投机 141 vs 你 89.4（+58%），差距来自**图的结构**（详见 §4.2）：
+
+| | decode 图节点数 |
+|---|---|
+| nib | **288–452** |
+| 你的 llama.cpp | **12,464** |
+
+**27–43 倍。** 这个差距是「整个 decode 融成少数几个大 kernel」带来的，不是某个 kernel 快 58%。
+
+**单独移植一个 MoE kernel 进 ggml，它照样要经过 ggml 的 graph 调度 —— launch 数一个都不会少。**
+
+#### 4.0.3 kernel 假设了完全不同的数据结构
+
+nib 的 16-byte aligned SoA 重排（§4.3）、它的张量布局、它的 KV 组织，都是为 nib 自己的 engine 设计的。kernel 签名里全是它自己的结构体。
+
+拿过来要么重写（那就不是移植），要么把 nib 的内存布局搬进 ggml（那是重写 ggml）。
+
+#### 4.0.4 平台不匹配
+
+nib 是 Linux：`/proc/self/exe`、`readlink`、`mmap`、`sys/mman.h`。本机是 **Windows + eGPU**。这是额外一层障碍。
+
+#### 4.0.5 维护成本
+
+nib 是 54 星的个人项目，没有上游。你的 fork 要跟 llama.cpp 上游走。手写 kernel 会让你**永远无法 merge 上游**——而 §9.5.4 已经证明，上游合并的正是同一套 `GGML_CUDA_INK2_*` 融合。
+
+#### 4.0.6 值得借鉴的三点（学思路，不搬代码）
+
+| 借鉴点 | 说明 | 详见 |
+|---|---|---|
+| **SoA 重排** | 不是「连续布局」。SoA 把**同一位置的字段**（scale、weight）分开存，让一个 warp 读到的都是同类型数据。这可能是你测「连续布局无效」而 nib 有效的原因 | §4.3 |
+| **寄存器占用** | 你的专家 kernel 已是 0 spill，但寄存器 150–165，nib 是 112–140。差 10–25 个意味着 occupancy 空间。只读它的 kernel 学怎么压，不用搬代码 | §4.4 |
+| **WGP 感知的共驻留守卫** | 跨 48/42/35/32/30/16-WGP GPU 都安全。你现在单卡用不上，换卡时有用 | §4.5 |
+
+#### 4.0.7 更划算的路径
+
+| 顺序 | 做什么 | 成本 | 预期 |
+|---|---|---|---|
+| 1 | `--spec-draft-sampling probabilistic` | **10 分钟** | 未知，可能 136→155 |
+| 2 | 五种 ngram + 温度实验 | 1 天 | 未知 |
+| 3 | shortlist head（算法层，可移植） | 2–3 天 | 接受率 + draft 提速 |
+| 4 | NVFP4 分层量化（纯数据） | 半天 | 质量 ×3 |
+| 5 | SoA 重排实验 | 1–2 周 | 未知 |
+| — | **移植 nib 的 kernel** | **数月** | **拿不到 58%** |
+
+**第 1 步只要 10 分钟。** 在花几个月移植 kernel 之前，先花 10 分钟试那个参数。
+
+如果 1–4 步把 136 提到 170+，那 kernel 工作的紧迫性就基本消失了。
+
+#### 4.0.8 两个目标别混
+
+nib 证明了**这张卡能跑 186.8**，但那是**另一个引擎**。
+
+- 如果你要的是「nib 那么快」→ 换引擎（或等 nib 支持 Windows）
+- 如果你要的是「我的 llama.cpp fork 更快」→ 走 §10 那 12 步，**不是搬 kernel**
+
 ### 4.1 nib 同卡对比
 
 `Chromadera/nib`（54★，原生 C++17/HIP，无框架依赖，支持 RDNA3 `gfx1100`-`gfx1103` 和 RDNA4 `gfx1200`/`gfx1201`）。
@@ -984,9 +1083,13 @@ RX 9070 XT（`gfx1201`），221.3 tok/s decode，5,396 tok/s prefill（24.1K pro
 
 ## 5. 接受率：跨方案的核心变量
 
-### 5.1 本机的两个 drafter
+### 5.1 本机的两个 drafter（DSpark 是默认，DFlash2 是可选）
 
-`NOTES-local.md`（2026-11-29）：
+> **先说清状态**：当前最优配置用 **DSpark**（`--spec-type draft-dspark`）。
+> DFlash2 已实现（四项改动都在），但**没有设为默认**，需要显式切换。
+> 下面的对比是「同一条件下两者的成绩」，不代表你现在的配置。
+
+`NOTES-local.md`（2026-11-29）的 headline 表：
 
 | setup | tok/s | acceptance | mean accept length |
 |---|---:|---:|---:|
@@ -994,9 +1097,11 @@ RX 9070 XT（`gfx1201`），221.3 tok/s decode，5,396 tok/s prefill（24.1K pro
 | DSpark drafter | 134-136 | 66.8 % | 2.61 |
 | **DFlash2 drafter** | **155-168** | **78.9 %** | **4.85** |
 
-DFlash2 在这张卡上比 DSpark 好约 +20%。两个数字都是计数 prompt（1200 token，thinking off）；短答案和代码更低。
+DFlash2 在这张卡上比 DSpark 好约 +20%。**但注意：这两个数字都是计数 prompt（1200 token，thinking off）**，短答案和代码更低。
 
-**DFlash2 vs DSpark，三个上下文档位**（条件完全一致：同模型、同卡、`--spec-draft-n-max 5`、散文总结 prompt、`cache_prompt: false`、`max_tokens 400`、无 vision encoder、单槽）：
+**日常场景要看下面那张三档表**：散文总结 prompt 下 DFlash2 是 111.6（2k）/ 94.7（30k），不是 155–168。
+
+**DFlash2 vs DSpark，三个上下文档位**（条件完全一致：同模型、同卡、`--spec-draft-n-max 5`、散文总结 prompt、`cache_prompt: false`、`max_tokens 400`、无 vision encoder、单槽。**这是唯一能公平对比两者的footing**；本文件更早的数字取自不同深度和 draft 数，不能和这些混用）：
 
 **Context 65536（F16 KV，`--spec-draft-n-ubatch 512`）**
 
@@ -1712,19 +1817,30 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 
 #### 9.6.3 你在这张表上的位置
 
-| 实现 | 硬件 | decode 代码场景 | 备注 |
-|---|---|---|---|
-| **本机（本分支）** | 7900 XTX 24GB eGPU | **136.39**（DSpark n=5） | 实测 |
-| 本机（DFlash2） | 同上 | **155–168** | 实测，+20% |
-| AMD Makdok 分支（作者） | 7900 XTX 24GB | 110–111 | README，n=3 |
-| Intel B70 | Arc Pro B70 32GB 180W | 165.9 @4K | Adaptive DSpark-7 |
-| 3090 配方 | RTX 3090 ×2 | 313 | 官方 NVFP4，TP2 |
-| 3090 配方 | RTX 3090 ×1 | 242 | |
-| **nib** | 7900 XTX 24GB | **186.8**（加权） | 手写 HIP |
-| **nib** | 7900 XTX 24GB | **191.2**（code） | |
-| **loom** | 7900 XTX 24GB | 217@2k | Linux only |
+| 实现 | 硬件 | decode | 条件 | 备注 |
+|---|---|---|---|---|
+| **本机（当前最优配置）** | 7900 XTX 24GB eGPU | **136.39** | DSpark n=5，`-b 8192 -ub 2048`，22,676 token 深度 | **这是你实际在跑的**（J10） |
+| 本机（DFlash2，计数 prompt） | 同上 | 155–168 | 1200 token 计数 prompt，thinking off，接受率 78.9% / 4.85 | 已实现但**不是默认** |
+| 本机（DFlash2，散文 2k） | 同上 | 111.6 | 散文总结 prompt，n-max 5，单槽 | 日常场景 |
+| 本机（DFlash2，散文 30k） | 同上 | 94.7 | 同上 | 日常场景 |
+| 本机（DSpark，散文 2k） | 同上 | 88.9 | 同上 | 对照 |
+| 本机（无投机） | 同上 | 89.4 | `tg128` | |
+| AMD Makdok 分支（作者） | 7900 XTX 24GB | 110–111 | n=3，52,804 token prompt | README |
+| Intel B70 | Arc Pro B70 32GB 180W | 165.9 | @4K，Adaptive DSpark-7，T=0.6 | |
+| 3090 配方 | RTX 3090 ×2 | 313 | 代码场景，k=7 | 官方 NVFP4，TP2 |
+| 3090 配方 | RTX 3090 ×1 | 242 | 同上 | |
+| **nib** | 7900 XTX 24GB | **186.8** | BetterBench 加权，`--slots 8 -c 262848 --kv-type q8_0 --sparse-pages 224` | 手写 HIP |
+| **nib** | 7900 XTX 24GB | **191.2** | `code` 类别 | |
+| **nib** | 7900 XTX 24GB | ~141 | 非 MTP `tg128` | 基础 kernel 对比 |
+| **loom** | 7900 XTX 24GB | 217 | @2k，adaptive drafting，64k 上限 | Linux only |
 
-**注意**：你的 DFlash2 数字（155–168）已经接近 Intel B70（165.9），而 B70 是 32GB / 180W 的卡。
+**⚠ 关于 DFlash2 的 155–168**：那是 **counting prompt（1200 token，thinking off）** 的成绩，不是通用场景。
+
+日常散文场景下 DFlash2 是 **111.6（2k）/ 94.7（30k）**（§5.1 三档表），比 DSpark 的 88.9 / 88.5 好，但远不是 155。
+
+**当前最优配置仍用 DSpark**（`--spec-type draft-dspark`，J10 的 136.39），DFlash2 是**已实现但未设为默认**的选项。
+
+如果要切 DFlash2，需要用 `maternion/Inkling-2-Mini-DFlash2-GGUF` 的 drafter，且 `NOTES-local.md` §"DFlash2 support: four changes, each one required" 记录的四项改动都必须保留（缺任何一项会加载失败或静默不草稿）。
 
 #### 9.6.4 优劣与适用场景
 
