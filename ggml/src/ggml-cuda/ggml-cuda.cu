@@ -7239,7 +7239,7 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
     static const bool dbg_stamp = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE_STAMP"); return e && e[0] != '0'; }();
     if (dbg_stamp) {
         std::vector<double> d;
-        for (int k = 2; k < st.n_used; ++k) {
+        for (int k = 3; k < st.n_used - 1; ++k) {
             d.push_back((double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
         }
         std::sort(d.begin(), d.end());
@@ -7248,7 +7248,7 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
         // the largest delta and whose it is: a delta of hundreds of milliseconds next to a 40 us median is either a real
         // stall or the host falling behind, and the key says which launch it landed on
         int kmax = 0;
-        for (int k = 3; k < st.n_used; ++k) {
+        for (int k = 3; k < st.n_used - 1; ++k) {
             if ((double) (st.hbuf[k + 1] - st.hbuf[k]) > (double) (st.hbuf[kmax + 1] - st.hbuf[kmax])) {
                 kmax = k;
             }

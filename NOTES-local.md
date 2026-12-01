@@ -950,9 +950,17 @@ inefficiency visible here; the ring is 40 layers of 1,536 queries against 2,560 
 
 **CONT is 19.3 % and is not waste** (see the earlier section: 151 MB per call at 1,094 GB/s).
 
-**`FUSED SIGMOID x8` at 2,623.8 us a call, 48 calls, 125.9 ms** is the one item in this table nobody has looked at. It is
-a fused group of eight element-wise nodes; 2.6 ms for a few 2,304 x 1,536 passes is 10 to 20 times what the traffic
-suggests, and it is now the second largest item after attention. That is where the next measurement should go.
+**`FUSED SIGMOID x8` at 2,631.8 us a call, 48 calls, 126.3 ms** is the one item in this table nobody had looked at. It
+is the MoE router's weight normalisation: `ffn_moe_logits [128, 1536]` in, `ffn_moe_weights_scaled [1, 8, 1536]` out,
+eight nodes (sigmoid, reshape, sum_rows, clamp or scale_bias, div, reshape, scale). With `GGML_CUDA_INK2_ROUTER=0` the
+same 126.4 ms shows up under `FUSED SUM_ROWS x4`, and the launch count rises by exactly 48, so the fusion is real and
+the 126 ms is the group's own cost rather than a misattribution.
+
+It is still the strangest number in the table: 20,000 elements through eight element-wise nodes, and the router matmul
+that produces its input (`MUL_MAT f32 k2304 n128`) takes 118.5 us where this takes 2,631.8. Either the fused kernel is
+launched with a grid sized for the wrong tensor, or the eight nodes are not actually fused and 8 launches of ~330 us
+each is what is being measured. That is the next thing to read, in `ggml_cuda_ink2_match_router_norm`
+(`ggml-cuda.cu:6245`) and its kernel.
 
 ## What did not help
 
