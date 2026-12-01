@@ -4042,6 +4042,21 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 
 按「成本 × 收益」排序，每步都有明确的验收标准。
 
+> **2026-12-01 实测进度**：下面 14 步里 7 步已经有结论，逐条标在各自的小节里。汇总：
+>
+> | 步 | 状态 | 结论 |
+> |---|---|---|
+> | -1 hot31k drafter | ❌ 不可用 | `joint_proj` 期望 2816×768，文件是 5120×768；两种 DSpark 变体形状不同，不是配置问题 |
+> | 0 probabilistic | ❌ 负收益 | 接受率 36.3→51.3%，但 decode **−48.5%**（`all_outputs` 强制全位置出 logits） |
+> | 1 ngram | ✅ 有收益 | `ngram-mod` + `n_min=0` 合计 **+7.9%**（默认 `n_min=48` 是 −0.4%），中文 +15% |
+> | 4 probabilistic 成本 | = 第 0 步 | 同上 |
+> | 5 mix_rows 核实 | ❌ 假设不成立 | decode 图 1 次 CONT / 1,277 launches；verify 图 **0 次** / 1,216 launches |
+> | 7 wo_ud 字节数 | 已测，非问题 | 126 ms 是 per-op tracer 的底噪，不是模型行为 |
+> | 8 4-D transpose | ❌ 已跑满带宽 | 151 MB/次、**1,094 GB/s**，没有余量 |
+>
+> 剩下 7 步（2 温度、3 `p_split`、6 重算 A 组、9 量化对比、10 block_size、11 shortlist head、12 理解 nib 141）未做。
+> 另外 §0.0 的配置速览也已过期：默认是 DFlash2 / `-ub 1536`，不是 DSpark / `-ub 2048`。
+
 ### 第 -1 步：换 hot31k drafter（30 分钟）⭐ 最省事
 
 ```bash
@@ -4051,6 +4066,13 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 # 验收：code / 中文 / 散文 三类各自 tok/s 与接受率 vs 现在的 136.39
 # 注意：n-max 要重扫（降维后 draft 变便宜，最优宽度可能变大）
 ```
+
+> **2026-12-01 实测：不可用。** 文件能从 hf-mirror 下（415 MiB，28 秒），但加载失败：
+> `check_tensor_dims: tensor 'joint_proj.weight' has wrong shape; expected 2816, 768, got 5120, 768`。
+> `load_tensors_dspark`（`dspark.cpp:123`）建 `{n_embd + 2*rank, 3*rank}` = 2,816×768，
+> `load_tensors_layers_dsv4`（`dspark.cpp:223`）建 `{2*rank + 2*n_embd, 3*rank}` = 5,120×768 —— 文件是后者。
+> 也就是说这个 drafter 按 DeepSeek-V4 backbone 的布局训练，本分支把 `VARIANT_DSPARK` 路由到前者
+> （`dflash.cpp:121`）。要么重新导出，要么加一条接受 dsv4 形状的路径，不是改参数能解决的。
 
 详见 §2.0。
 
@@ -4062,6 +4084,11 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 # 确认 p_min = 0（默认就是）
 # 验收：temp 1.0 下接受率 vs 66.2%
 ```
+
+> **2026-12-01 实测：负收益，不要开。** 三种 prompt（code / prose / 中文，各 256 token）：
+> 接受率 36.3 → **51.3%**，但 decode 82.2/67.4/63.8 → 41.3/33.7/34.8 tok/s，合计 **−48.5%**。
+> 原因是 `speculative.cpp:1605` 的 `all_outputs` 被 probabilistic 强制为真，每个 block 位置都要出 logits。
+> 要重启这项，前提是先把 `all_outputs` 解耦，那是改代码。
 
 如果提到 75%+，按算术 136 → 155+。
 
@@ -4076,6 +4103,13 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 --spec-type ngram-map-k
 # 验收：哪个在代码场景下 > 136.39
 ```
+
+> **2026-12-01 实测：`ngram-mod` 有收益，但默认的 `n_min` 是坑。** 同样三种 prompt：
+> `n_min=48`（默认）合计 212.5 vs 基线 213.4（**−0.4%**，接受率 28.7%）；
+> `n_min=0` 合计 **230.3（+7.9%）**，接受率 42.9%，中文 63.8 → 73.4（**+15%**）。
+> 命令：`--spec-type ngram-mod --spec-ngram-mod-n-min 0 --spec-ngram-mod-n-max 8`。
+> 优点是不需要 drafter、不占显存；缺点是 mean draft 2.57（DFlash2 是 4.85），长可预测文本上 DFlash2 仍更强。
+> 已进 `start.bat` 的 `INK_SPEC=ngram`。
 
 ### 第 2 步：温度实验（1 小时）
 
@@ -4108,6 +4142,13 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 # 对比 n_tokens=1（decode）与 n_tokens=6（verify）的 CONT 计数
 # 验收：若 verify 的 CONT >> decode，§3.1 成立
 
+> **2026-12-01 实测：假设不成立。** `GGML_CUDA_INK2_TRACE=1` 数出来：decode 图（`-p 0 -n 32`）1,277 launches /
+> **1 次 CONT**；verify 图（server + DFlash2，接受率 72%、mean len 4.60）1,216 launches / **0 次 CONT**。
+> verify 比 decode 还少。decode 那 1 次是 `mix_rows` 对单 token 的正常拷贝（`inkling2.cpp:545`）。
+> 另外 verify 图的 launch 数比 decode 步还少，这正是投机解码在这里能赚的原因。
+> 方法提醒：server 自己不会打印 `TRACE=1` 的直方图（那是 exit handler），`TRACE_AT` 只对 `=3` 生效；
+> 用 `TRACE=1` + `TRACE_AT=3` 才打得出。
+
 # 检查 n_q / n_states 实际值
 # 在 ggml_cuda_ink2_match_mix 里打印，或看 layer.attn_res_query 的 ne[1]
 # 验收：若 n_q > 3 或 n_states > 6，融合不命中，就是这里
@@ -4133,6 +4174,11 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 ```bash
 # 在 ggml_cpy_scalar_cuda 入口打印 can_be_transposed
 # 验收：确认 line 306 走的是标量还是 tiled 分支
+
+> **2026-12-01 实测：已跑满带宽，不是目标。** `GGML_CUDA_INK2_CPY_DBG=1` 显示主 prefill 图里那 1,033 次 CONT 是
+> `ne 1025 12 1536`、`nb02 = nb01*24` 的跨步视图，搬 18,432 行 × 4,100 字节 = **151 MB/次**，
+> 138 µs 即 **1,094 GB/s**，已在卡的流式带宽之上。它走的是 `cudaMemcpy2DAsync`（`cpy.cu:499`），不是标量内核。
+> 一条按行向量化的替代实现（每线程 16 字节）困惑度逐位一致但**端到端零变化**，已回退。
 ```
 
 ### 第 9 步：量化对比（半天）
