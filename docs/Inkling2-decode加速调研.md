@@ -2292,6 +2292,112 @@ fused page-score + Top-K kernel 把候选 key 放在 `uint32_t key[SLOTS]` **VGP
 
 **最直接的可借鉴点**：`NOTES-local.md` §1.9 测出你的专家 kernel 寄存器 150-165，而参考实现 112-140。**这个 PR 展示了「寄存器超了就换算法形状」的完整范式** —— 不是硬压寄存器，而是换一个不需要那么多寄存器的实现。
 
+### 8.3d Fork 里的黑马：`y0uq/Nibble`
+
+nib 有 7 个 fork。**`y0uq/Nibble` 是唯一一个跑在上游前面的**（2026-12-01 01:10 推送）。
+
+| 项 | 值 |
+|---|---|
+| 仓库 | `https://github.com/y0uq/Nibble` |
+| 与上游关系 | fork of `Chromadera/nib`，**main 分支** |
+| 领先上游 | **2 个 commit** |
+| 验证硬件 | **RX 9060 XT（gfx1200, RDNA4, 16GB）** |
+
+#### 8.3d.1 多了什么
+
+上游最新是 `1b74907e`（v0.4.1，`--sparse-meta q4` 空指针修复）。Nibble 在它之上加了两个 commit：
+
+| commit | 内容 | 规模 |
+|---|---|---|
+| `e499c16d` | **Add per-attention KV formats and embedded chat templates** | **+47,058 / −112** |
+| `e70fb43f` | Merge upstream sparse attention fix（把上游 `1b74907e` 合进来） | +316 / −61 |
+
+#### 8.3d.2 核心贡献一：混合 KV 格式（per-attention KV formats）
+
+**现在的 nib 只能全局一个 `--kv-type`。** Nibble 加了两个细分参数：
+
+```
+--kv-type-global    # 全局 attention 层
+--kv-type-swa       # 滑动窗口层
+```
+
+**为什么这有用**：Inkling 2 Mini 是**混合注意力**（全局层 + SWA-1536 滑窗层）。全局层要长上下文（Q8_0 保质量），SWA 层只有 1536 token（Q4_1 够用）。
+
+**实测（`results/REPORT.md`，gfx1200，262,144 上下文）**：
+
+| KV 格式 | 最小空闲 VRAM | PP 32K | TG512 32K | PP 128K | TG512 128K |
+|---|---:|---:|---:|---:|---:|
+| 基线 Q8_0 / Q8_0 | 0.943 GiB | 2097.62 | 49.85 | 1683.36 | 39.18 |
+| **候选 Q4_1 / Q8_0** | **2.692 GiB** | 2078.87 | **51.44** | 1689.22 | **43.89** |
+
+**关键收益**：
+
+- **空闲显存 0.943 → 2.692 GiB（+185%）**
+- **128K 处 decode 39.18 → 43.89 tok/s（+12%）**
+- prefill 几乎不变（−0.9% ~ +0.3%）
+
+**质量验证（很严）**：
+
+| 检查 | 结果 |
+|---|---|
+| 深度 64/512/1024/1536/2049 的 token 对比（FP32 oracle） | 与均匀 Q8_0 **top-1 全 5 档一致**，mean KL **0.0739 nats** |
+| 与均匀 Q4_1 对比 | 5 档中 4 档一致（唯一不一致在深度 64） |
+| Teacher-forced PPL（2,040 token） | Q8_0 1.1037 / Q4_1 1.0913 / **混合 1.0915** |
+| 遗留 flag 兼容 | uniform 模式下与上游**字节相同** |
+| 256,847 token 的 needle | **`JADE-OTTER-6187` 找到** |
+
+**注意 PPL 那行**：混合（1.0915）比 Q8_0（1.1037）**还低** —— 因为 Q4_1 部分在这个测试集上恰好更好，不是混合的功劳。作者如实列出了全部四组数字，没有挑好看的。
+
+#### 8.3d.3 核心贡献二：内嵌 chat template（jinja）
+
+**移植了 llama.cpp 的完整 jinja 模板引擎**：
+
+| 文件 | 行数 |
+|---|---|
+| `third_party/llama-jinja/`（整套） | 约 47 KB |
+| `vendor/nlohmann/json.hpp` | **26,367 行** |
+| `src/unicode-data.cpp` | **11,019 行** |
+| `common/jinja/{lexer,parser,runtime,value,string}` | 约 5,900 行 |
+
+来源标注：llama.cpp 的 `115deee8ecfbbacb1ab8a6137b62aac1f2f0724d` 版本，附 upstream 和 nlohmann 的许可证。
+
+**用法**：`serve --embedded-chat-template`（**opt-in**），启动时编译 GGUF 里的模板，每次请求一个渲染上下文。**原生渲染器仍是默认。**
+
+**验证**：9 个集成 fixture 全部匹配参考文本和 ID，覆盖普通文本、带 reasoning、developer 归一化、Unicode 和字面 marker、tool 声明、不同 tool call/result、字符串和对象参数、zero effort。
+
+**实测**：Pi 用两种渲染器都完成了流式 tool 往返，各读到 `fixture.txt` 返回 `COBALT-WREN-94731`。
+
+#### 8.3d.4 为什么这算「超越」
+
+**不是性能超越**（README 的 186.8 没变），而是**能力超越**：
+
+| 维度 | 上游 nib | Nibble |
+|---|---|---|
+| KV 格式 | 全局单一 | **全局/SWA 分开配** |
+| 显存利用 | 固定 | **省 1.75 GiB** 或换 12% decode |
+| chat 模板 | 自写渲染器 | **可选用 llama.cpp 的 jinja**（完全兼容） |
+| 上游修复 | — | 已合并 |
+
+#### 8.3d.5 值得学的两点
+
+**① 报告的诚实度**
+
+`results/REPORT.md` 有几处主动声明「不算数」：
+
+> GPU utilization was high during these comparisons, so treat those speeds as **observations under concurrent external GPU activity**.
+> One concurrent answer differed from its isolated replay while the other matched. Requests use temperature 1, so **this replay comparison is nondeterministic and does not establish slot contamination**.
+> A desktop-target claim is **not made** because KDE presence was not recorded during the run.
+
+**这种「主动排除自己不利结论」的写法比数字本身有价值。**
+
+**② 混合 KV 这个思路可以直接用**
+
+llama.cpp 已经有 `-ctk` / `-ctv`（K/V 分开），但**没有「全局层 vs SWA 层分开」**。
+
+你的 `NOTES-local.md` §E 提过「不对称 KV 量化（2026-11-26 合并后已支持，未实测）」。**Nibble 证明了这条路值 12% 的深上下文 decode + 1.75 GiB 显存。**
+
+**如果 llama.cpp 支持按层类型设 KV 类型，你在 262K 场景可能拿到类似收益。**
+
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
 HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
