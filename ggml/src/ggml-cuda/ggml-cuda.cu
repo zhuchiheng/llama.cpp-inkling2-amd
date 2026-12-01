@@ -7231,16 +7231,42 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
     for (int k = 2; k < st.n_used; ++k) {
         stamp = std::min(stamp, (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
     }
+    // GGML_CUDA_INK2_TRACE_STAMP=1 prints what the stamp cost was taken to be and how the deltas are spread, which is what
+    // tells whether a launch waited on the host (a long delta next to a burst of short ones) or really took that long.
+    static const bool dbg_stamp = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE_STAMP"); return e && e[0] != '0'; }();
+    if (dbg_stamp) {
+        std::vector<double> d;
+        for (int k = 2; k < st.n_used; ++k) {
+            d.push_back((double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
+        }
+        std::sort(d.begin(), d.end());
+        const double med = d.empty() ? 0.0 : d[d.size()/2];
+        const double p99 = d.empty() ? 0.0 : d[(size_t) (d.size()*0.99)];
+        // the largest delta and whose it is: a delta of hundreds of milliseconds next to a 40 us median is either a real
+        // stall or the host falling behind, and the key says which launch it landed on
+        int kmax = 0;
+        for (int k = 3; k < st.n_used; ++k) {
+            if ((double) (st.hbuf[k + 1] - st.hbuf[k]) > (double) (st.hbuf[kmax + 1] - st.hbuf[kmax])) {
+                kmax = k;
+            }
+        }
+        fprintf(stderr, "ink2 stamp: %d deltas, stamp %.2f us, median %.2f, p99 %.2f, max %.2f on '%s' (k %d of %d)\n",
+            int(d.size()), stamp, med, p99, d.empty() ? 0.0 : d.back(),
+            kmax > 0 ? st.keys[kmax].c_str() : "?", kmax, st.n_used);
+    }
     // the first launch of a graph waits for the host to finish queueing the graph: the spin kernel only covers part of
     // it, and the rest lands in the delta of that launch. It is counted apart (st.first_us) so that an op that happens
     // to run first is not reported as slow.
-    for (int k = 3; k < st.n_used; ++k) {
+    for (int k = 3; k < st.n_used - 1; ++k) {
         const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
         g.sum_us[st.keys[k]] += us;
         g.count[st.keys[k]]  += 1;
         g.total_us           += us;
     }
+    // the last delta would be from the last op's stamp to the stamp this function just added, i.e. the host readback
+    // (cudaMemcpy plus the synchronize) rather than GPU work: it is counted apart with the first launch
     g.first_us += (double) (st.hbuf[3] - st.hbuf[2]) * st.us_per_tick - stamp;
+    g.first_us += (double) (st.hbuf[st.n_used] - st.hbuf[st.n_used - 1]) * st.us_per_tick - stamp;
     g.stamp_us += stamp;
     g.graphs++;
 
@@ -7252,20 +7278,21 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
     if (only_graph > 0 && ++st.n_graphs == only_graph) {
         std::map<std::string, std::pair<double, long>> one;
         double total = 0.0;
-        for (int k = 3; k < st.n_used; ++k) {
+        for (int k = 3; k < st.n_used - 1; ++k) {
             const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
             one[st.keys[k]].first  += us;
             one[st.keys[k]].second += 1;
             total += us;
         }
-        const double first = (double) (st.hbuf[3] - st.hbuf[2]) * st.us_per_tick - stamp;
+        const double first = (double) (st.hbuf[3] - st.hbuf[2]) * st.us_per_tick - stamp +
+                             (double) (st.hbuf[st.n_used] - st.hbuf[st.n_used - 1]) * st.us_per_tick - stamp;
         std::vector<std::pair<double, std::string>> v;
         for (const auto & kv : one) {
             v.push_back({ kv.second.first, kv.first });
         }
         std::sort(v.rbegin(), v.rend());
-        fprintf(stderr, "ink2 graph %d: %d nodes, %.1f us, %d launches (first launch %.1f us, not in the table)\n",
-            only_graph, st.n_nodes, total, int(st.n_used) - 3, first);
+        fprintf(stderr, "ink2 graph %d: %d nodes, %.1f us, %d launches (first and last launch %.1f us, not in the table)\n",
+            only_graph, st.n_nodes, total, int(st.n_used) - 4, first);
         for (const auto & e : v) {
             const long c = one.at(e.second).second;
             fprintf(stderr, "ink2 graph %d: %7.1f us %8.2f us each  %s\n", only_graph, e.first, e.first / c, e.second.c_str());

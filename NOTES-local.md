@@ -910,13 +910,19 @@ The fix is two lines and both halves are needed: `ggml_cuda_ink2_trace` now runs
 the tick writes `keys[n_used] = cur` (its own slot) instead of `keys[n_used - 1]`. Measured on the same graph three
 times, `FUSED RMS_NORM x2` now reads **150.8 / 151.3 / 150.6 us** per call where it read 105 / 5,341 / 163 before.
 
-**What is still wrong**, so the next reader does not trust the table completely: the graph total is still unstable
-(663 / 1,227 / 406 ms for the same 12,546 nodes) and the largest entry of a graph still drifts between runs, which
-points at the first launches of a graph absorbing the `cudaStreamSynchronize` inside `evt_close`. `first_us` now counts
-the first launch apart and `GGML_CUDA_INK2_TRACE_GRAPH=n` prints a single graph on its own, but a profile should be taken
-from a graph in the middle of a prompt and cross-checked against the wall clock before anything is concluded from it.
-The one number that did survive this check is the relative weight of the ops within a graph, which is what the earlier
-sections used.
+**The second half of the bug was the last delta.** `GGML_CUDA_INK2_TRACE_STAMP=1` prints the spread of the deltas and
+names the launch that owns the largest one. On the same graph the largest delta was 844 ms, on `FUSED RMS_NORM x2`, at
+`k 2266 of 2267`: the *last* op of the graph. Its delta runs from its own stamp to the stamp that `evt_close` adds before
+reading the buffer back, so it was measuring the `cudaMemcpy` and the `cudaStreamSynchronize`, not GPU work, and it was
+filed under whichever op happened to be last. That single entry is what made the same graph read 663 / 1,227 / 406 ms.
+
+Both ends are now counted apart (`first and last launch` in the header line). The same graph, three runs:
+`FUSED SIGMOID x8` 2,673.76 / 2,669.56 / 2,669.51 us, `FLASH_ATTN_EXT_BANDED f16 kv 2560 far` 1,211.33 / 1,187.42 us,
+`MUL_MAT q8_0 k2304 n3072` 372.10 / 369.78 us, and the second run of one graph reproduces `MUL_MAT_ID` to 0.06 %.
+
+**What is left**: the first graph of a process still shows a stall of a few hundred milliseconds near its start
+(`MUL_MAT bf16` at 6,137 us a call in run 1 against a normal 250 us), which is warm-up and not a property of the op. So a
+profile should still be taken from a graph after the first, which `GGML_CUDA_INK2_TRACE_GRAPH=n` now makes easy.
 
 ## What did not help
 
