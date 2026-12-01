@@ -45,6 +45,16 @@ rem   ngram-mod with its default n_min=48  73.8 / 67.3 / 71.4,      28.7 %, tota
 rem   ngram-mod with n_min=0               85.4 / 71.5 / 73.4,      42.9 %, total 230.3 (+7.9 %)
 rem   --spec-draft-sampling probabilistic  41.3 / 33.7 / 34.8,      51.3 %, total -48.5 %: do not use it, it forces
 rem     every block position to emit logits (speculative.cpp:1605), which costs more than the acceptance wins
+rem
+rem Draft width (--spec-draft-n-max), INK_TEMP=0.6, same three prompts:
+rem   1   78.4 / 85.9 / 86.7, 57.4 % accepted, total 251.0
+rem   2   92.0 / 91.4 / 88.5, 55.9 %,             total 271.9
+rem   3   85.4 / 102.5 / 92.1, 50.4 %,            total 280.0  <- default
+rem   4   85.1 / 101.2 / 89.1, 42.2 %,            total 275.4
+rem   5   90.1 / 79.4 / 87.0,  42.5 %,            total 256.5  <- the old default
+rem   6   73.5 / 95.0 / 76.6,  30.9 %,            total 245.1
+rem Acceptance falls monotonically with the width while throughput peaks at 3: a longer draft mostly adds verify work.
+rem A code prompt prefers 5 (90.1 against 85.4); the other two prefer 3 by a wide margin.
 rem So the n_min default of 48 is a trap and 0 is worth having, but ngram drafts shorter (mean 2.57) and gives up the
 rem model: it wins on mixed prose and Chinese, DFlash2 stays better on long predictable text. INK_SPEC=ngram switches.
 setlocal
@@ -76,6 +86,10 @@ rem Prompt-reading batch, see the header: 1536 is the measured best on both side
 if not defined INK_UB set "INK_UB=1536"
 rem Temperature: 0.6 is measured 20 % faster than the 1.0 the model card recommends, with no loss in the answers checked.
 if not defined INK_TEMP set "INK_TEMP=0.6"
+rem Draft width: 3 is measured +9.2 % over 5 on three prompts (see the header), and the acceptance rate falls monotonically
+rem with the width (57.4 % at 1 down to 30.9 % at 6) while throughput peaks at 3, because a longer draft mostly adds verify
+rem work. Only a code prompt prefers 5; INK_NMAX=5 restores it.
+if not defined INK_NMAX set "INK_NMAX=3"
 
 if defined INK_MODEL (set "MODEL=%INK_MODEL%") else (set "MODEL=D:\software\llama_cpp\model\inkling2\Inkling-2-Mini-UD-Q4_K_XL-old.gguf")
 if defined INK_DRAFT (set "DRAFT=%INK_DRAFT%") else (set "DRAFT=D:\software\llama_cpp\model\inkling2\dflash2\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf")
@@ -133,7 +147,7 @@ rem The first stream holds the tokens and the sampling lines, the second the log
 rem the device and the draft statistics go). The window is minimised; stop.bat closes it.
 echo starting llama-server -- context %CTX%, port %PORT%, KV %KVT%
 rem INK_SPEC=ngram drops the drafter for n-gram drafting (see the header); anything else keeps DFlash2.
-set SPEC=-md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 5 --spec-draft-n-ubatch %KVU%
+set SPEC=-md "%DRAFT%" -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max %INK_NMAX% --spec-draft-n-ubatch %KVU%
 if /i "%INK_SPEC%"=="ngram" set "SPEC=--spec-type ngram-mod --spec-ngram-mod-n-min 0 --spec-ngram-mod-n-max 8"
 start "Inkling2 llama-server :%PORT%" /min cmd /c ""%EXE%" -m "%MODEL%" -dev ROCm0 -ngl 99 -fa 1 -c %CTX% -np 1 -b 8192 -ub %INK_UB% %KVT% --alias inkling-2-mini --jinja --no-reasoning-preserve --chat-template-kwargs "{\"reasoning_effort\":\"none\"}" %SPEC% %MMARG% --backend-sampling --temp %INK_TEMP% --top-p 1.0 --top-k 0 --min-p 0.0 --host 127.0.0.1 --port %PORT% 1>"%LOG%" 2>"%ERRLOG%""
 
