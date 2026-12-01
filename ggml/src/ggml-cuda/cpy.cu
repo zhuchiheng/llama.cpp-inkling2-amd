@@ -462,6 +462,14 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         src0->ne[3] == 1 && nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0) &&
         ggml_is_contiguous(src1);
 
+    // local DEBUG: GGML_CUDA_INK2_CPY_DBG=1 prints which branch a same-type copy takes (no behavior change)
+    static const bool cpy_dbg = []() { const char * e = getenv("GGML_CUDA_INK2_CPY_DBG"); return e && e[0] != '0'; }();
+    if (cpy_dbg && src0->type == src1->type) {
+        fprintf(stderr, "ink2 cpy: ne %lld %lld %lld %lld nb01 %zu elem %zu nb02 %zu want %zu transp %d contig1 %d\n",
+            (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2], (long long) src0->ne[3],
+            (size_t) nb01, (size_t) ggml_element_size(src0), (size_t) nb02,
+            (size_t) (ne00 * ne01 * ggml_element_size(src0)), int(can_be_transposed), int(ggml_is_contiguous(src1)));
+    }
     size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
 
     if (src0->type == src1->type && contiguous_srcs) {
