@@ -2398,6 +2398,131 @@ llama.cpp 已经有 `-ctk` / `-ctv`（K/V 分开），但**没有「全局层 vs
 
 **如果 llama.cpp 支持按层类型设 KV 类型，你在 262K 场景可能拿到类似收益。**
 
+### 8.3e 为 Inkling 2 量身定制的引擎全景（2026-12-01 搜索）
+
+**`nib` 不是孤例。** 至少 **17 个**从零写的专用引擎，覆盖 NVIDIA / AMD / Apple / Intel 四个平台。
+
+#### 8.3e.1 全景表（按平台分）
+
+| 仓库 | 星 | 平台 | 成绩 | 备注 |
+|---|---:|---|---|---|
+| **`Azcar15/Arcan`** | 6 | **AMD RDNA3 + Windows 11** | **158.9 tok/s（无投机）** | ⭐ **与本机同平台** |
+| `Chromadera/nib` | 55 | AMD RDNA3/RDNA4 Linux | 186.8（含 DSpark） | 本文主体 |
+| `tensorfish/squid5090` | **277** | NVIDIA 5090 | — | 星最多 |
+| `satellitedown/inkling-2-mini-abliterated-ingine` | 101 | NVIDIA 5090 | — | squid5090 的上游 |
+| `Eriskii/erisinky` | 63 | Apple Metal | — | Rust |
+| `Megla123/Scream-P100` | 32 | 2× Tesla P100 | 97 tok/s 写 / 1,030 读 | `ink2` 引擎 |
+| `itstxl/arcangel` | 23 | Intel Arc SYCL | — | |
+| `ltrgoddard/gall` | 11 | Apple Metal | — | |
+| `ManyGlue0/InklingEngine` | 5 | RTX 3090 | **172 tok/s，2.6× llama.cpp** | Rust + CUDA |
+| `habituallyidle/kuroshio` | 1 | RTX 5090 | — | Blackwell 专用 kernel |
+| `jqnfxa/inkling-rs` | 2 | NVIDIA CUDA | — | Rust，via kernite |
+| `Wshhgugugu/inkling-tp` | 1 | 2× T4 | — | 手写 CUDA |
+| `theaiman567/inkling-engine` | 1 | C++17/CUDA/AVX2 | — | VRAM→RAM→SSD 三层 |
+| `Elgoghel/inkling-engine` | 0 | Blackwell sm_120a | — | CUDA graph + PDL |
+| `blaesus/inkling395` | 0 | AMD Strix Halo | — | Vulkan |
+| `harsha-gouru/inkling-vulkan` | 1 | RDNA4 Vulkan | — | 连续批处理 |
+| `lzsnolimit/ink4060ti` | 0 | RTX 4060 Ti 16GB | — | |
+| `Solenopsisbot/squid-arcweld` | 0 | macOS Metal + Zig | — | |
+
+**还有一个 NVIDIA 的 Windows 原生**：`simon-ami/squid4070`（0★，Ada sm_89，**Linux + native Windows x64**，139.7 tok/s @16K，可加载 DSpark drafter）。
+
+#### 8.3e.2 ⭐ `Azcar15/Arcan` —— 和你**完全相同**的平台
+
+**这是本轮搜索最重要的发现。** 它是 **Windows 11 + ROCm 6.2 + RDNA3 gfx1100** 的零框架引擎，和 nib 同类，但**跑在 Windows 上**。
+
+| 项 | 值 |
+|---|---|
+| GPU | RX 7900 XT 20 GB（**你是 XTX 24 GB**） |
+| OS | **Windows 11 + ROCm 6.2**（`amdhip64_6.dll`） |
+| 构建 | VS2022 + `build-inkling.cmd` |
+| 依赖 | **零** llama.cpp / ggml / PyTorch / rocBLAS |
+| 量化 | NVFP4 / IQ4_NL / Q5_K / Q8_0 / BF16 / 混合 |
+
+**实测（NVFP4-All，kv=q4，`SYS_TDR=0`，零投机解码）**：
+
+| 上下文 | Prefill（q4） | **Decode（无投机）** |
+|---|---:|---:|
+| 16 | 462.3 tok/s | **158.94** |
+| 2,048 | **6,369.6** | **153.17** |
+| 4,096 | **6,615.9** | 149.71 |
+| 32,768 | 5,672.6 | **141.81** |
+| 65,536 | 4,996.2 | 133.72 |
+| 131,072 | — | **120.32–121.89** |
+| 262,144 | — | **101.13–101.87（100% 常驻）** |
+| 524,288 | — | **76.32（100% 常驻，20GB）** |
+| 1,048,576 | — | 48.90（KV4 环，需 24GB+ **← 你的卡**） |
+
+**⚠ 这个数字要仔细看**：
+
+| | 无投机 | 含投机 |
+|---|---:|---:|
+| **Arcan（Windows, 7900 XT）** | **158.94** | — |
+| **本机 llama.cpp（Windows, 7900 XTX）** | 89.4 | **136.39** |
+
+**Arcan 不开投机就 158.94，比你开投机还快 16%。** 它比你无投机快 78%。
+
+**这不是投机能解释的差距** —— 是**基础引擎的效率差**。
+
+**它的 256k 逐阶段剖析（10 ns 硬件时钟）**：
+
+| 阶段 | 时间 | 占比 | 带宽 |
+|---|---:|---:|---|
+| `Q4FAR8`（8× 全局 KV4 扫描 + merge） | 3.21–3.26 ms | 32.5% | **772 GB/s（101% 裸显存，靠 L3）** |
+| `LOOP24`（24× 融合循环尾） | 1.86–1.87 ms | 18.8% | |
+| `PLAIN24`（24× 融合非循环尾） | 1.70–1.72 ms | 17.2% | |
+| `LOCAL40`（40× 融合 QKV + SWA-1024） | 1.51 ms | 15.2% | qkv 754 GB/s |
+| `LM Head + Argmax`（200,058） | 0.64 ms | 6.4% | 761 GB/s（99.6%） |
+| `Global QKV + Near8` | 0.33 ms | 3.3% | |
+| `PrepPass` | 0.05 ms | 0.5% | |
+| Graph dispatch + WDDM sync + embed0 | ~0.55 ms | 5.6% | |
+| **总计（256k token，6.17 GB 流量）** | **9.85–9.89 ms** | 100% | **626.6 GB/s（82.0%）** |
+
+**关键洞察**：它把 82% 的裸 GDDR6 带宽用满了。你 `NOTES-local.md` §1.4 说「decode 每 token 读 1.70 GiB，**153 GB/s**」—— **也就是 17% 的带宽利用率**。
+
+**这解释了 89.4 vs 158.94 的全部差距。**
+
+**质量验证**：`32k` vs 未改参考实现：`kv=q4` **cos=0.9999901，32/32 精确 token**；`kv=q8` **cos=0.9999991，32/32 精确**。
+
+**⚠ 一个警告**：README 开头写「**Vibecoded with Gemini and a human in the loop**」。它自称 AI 生成 + 人工干预。虽然有 parity 验证，但**代码质量未经第三方审查**。
+
+#### 8.3e.3 血统关系（fork 链）
+
+```
+satellitedown/inkling-2-mini-abliterated-ingine  (101★, RTX 5090, CUDA)
+  ├── tensorfish/squid5090  (277★, RTX 5090, Zig + CUDA)
+  │     └── simon-ami/squid4070  (Ada sm_89, Linux + native Windows x64)
+  └── (kernel 设计被 squid5090 引用)
+```
+
+**`AtomicBot-ai/atomic-engine`** 提供了 prompt-lookup 投机的思路。
+
+#### 8.3e.4 对你的三个直接含义
+
+**① 你的 Windows 移植问题已经有答案**
+
+上一轮我评估「把 nib 移植到 Windows 要 2-4 天」。**但 `Arcan` 已经在那儿了** —— Windows 11 + RDNA3，零框架，158.94 tok/s。
+
+**你不需要移植 nib。** 你可以直接试 Arcan。
+
+**注意**：它是 7900 XT（20GB），你是 XTX（24GB）。它的 README 明确说 **1M 上下文需要 24GB+（如 XTX）**，所以你有余量。
+
+**② 你的 89.4 无投机不是「已经榨干」**
+
+`NOTES-local.md` §J4 结论是「所有旋钮都已试尽」。但 Arcan 证明**同一张卡的无投机可以到 158.94**。
+
+**差距不在旋钮，在带宽利用率**：你 153 GB/s（17%），它 626.6 GB/s（82%）。
+
+**你笔记 §J2 说「读专家权重只花 25%，75% 在别处」—— Arcan 的剖析证实了这点，但它的「别处」是高效的（Q4FAR8 跑到 101% 裸显存），你的「别处」是低效的。**
+
+**③ 一个必须交叉验证的点**
+
+Arcan 是「Vibecoded」，As 是 6 星。**它的 158.94 需要在你机器上复现才能信。**
+
+建议：**先跑 Arcan，用同一个 prompt 对比你的 136.39**。如果复现，那说明 llama.cpp 这条路的天花板确实在 136 附近；如果不复现，说明 Arcan 的数据有问题。
+
+**这是最快、最便宜的验证** —— 不需要改任何代码。
+
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
 HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
