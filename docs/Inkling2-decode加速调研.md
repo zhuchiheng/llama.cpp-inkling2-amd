@@ -1155,55 +1155,127 @@ llama-server -m ... -md ... -np 4
 
 **代价**：只支持 Inkling 2 Mini、只支持 RDNA3/RDNA4、**只在 Linux 上**（详见 §4.0.0b）。
 
-#### 4.0.0b nib 的操作系统支持 —— 只有 Linux
+#### 4.0.0b nib 的 OS 支持 + Windows 移植可行性评估
 
 **官方 Prerequisites 明写**（README §Building）：
 
 > - **Linux x86_64** with AMD ROCm (`hipcc`, `amdhip64`, `llvm-objcopy`, `clang-offload-bundler`, `llvm-readobj`)
 
-**代码里没有任何 Windows 分支**（四个核心源文件，`_WIN32` 判断全部 0 处）：
+**代码里没有任何 Windows 分支**（11 个宿主源文件，`_WIN32` 判断全部 0 处）。
 
-| 文件 | POSIX 依赖 | Windows 判断 |
-|---|---|---|
-| `engine.cpp` | 0 | **0** |
-| `server.cpp` | 3 | **0** |
-| `dspark_mtp.cpp` | 3 | **0** |
-| `gguf_loader.cpp` | 2 | **0** |
+##### 精确的 POSIX 依赖清单（逐文件扫描 `src/`）
 
-具体依赖：
+| 文件 | 大小 | mmap | socket | 其他 POSIX |
+|---|---|---|---|---|
+| `server.cpp` | 205 KB | — | **5 处** | `arpa/inet.h`, `netinet/in.h`, `netinet/tcp.h`, `poll.h`, `signal.h`, `unistd.h` |
+| `engine.cpp` | 184 KB | — | — | **无** |
+| `main.cpp` | 95 KB | — | — | 仅 `sys/stat.h`（跨平台） |
+| `gguf_loader.cpp` | 59 KB | **4 处** | — | `sys/mman.h`, `unistd.h` |
+| `dspark_mtp.cpp` | 48 KB | 2 处 | — | `readlink("/proc/self/exe")` |
+| `dflash2_mtp.cpp` | 42 KB | 2 处 | — | `sys/mman.h`, `unistd.h` |
+| `vision_encoder.cpp` | 36 KB | 2 处 | — | `dlopen` |
+| `engine.hpp` / `server.hpp` / `vision_encoder.hpp` / `bpe_tokenizer.hpp` | — | — | — | **无** |
 
-```cpp
-// server.cpp
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
+**18 个 `.hip` kernel 文件（约 1.5 MB）不含任何 POSIX 依赖** —— 它们只调 HIP runtime API，Windows 版 HIP SDK 完全一样。
 
-// dspark_mtp.cpp
-#include <sys/mman.h>
-#include <unistd.h>
-::readlink("/proc/self/exe", ...)     // ← Windows 没有
+##### 具体需要改的 API（全部位置）
 
-// gguf_loader.cpp
-#include <sys/mman.h>                  // ← Windows 没有
-#include <unistd.h>
+| POSIX API | 位置 | Windows 对应 | 难度 |
+|---|---|---|---|
+| `mmap` / `munmap` | `gguf_loader.cpp:632, 641, 1260, 1339`；`dspark_mtp.cpp:152, 160`；`dflash2_mtp.cpp:210, 218`；`vision_encoder.cpp:227, 234` | `CreateFileMapping` + `MapViewOfFile` | **低**（10 处，模式完全一样） |
+| `readlink("/proc/self/exe")` | `dspark_mtp.cpp:402` | `GetModuleFileNameW` | **极低**（1 处） |
+| socket 族 | `server.cpp`：`send:402`、`poll:417`、`recv:422/448/485/496/506`、`setsockopt:1584`、`close` 20+ 处 | `winsock2`（WSAStartup、`closesocket`、`SOCKET` 而非 int、`WSAPoll` 而非 poll） | **中**（约 30 处，但是标准套路） |
+| `dlopen` | `vision_encoder.cpp:629` | `LoadLibraryA` | **低**（可能只在可选路径） |
+| `usleep` / `sleep` | 未发现 | — | — |
+
+##### 工作量评估
+
+**核心结论：这个移植比我原先估计的小得多。**
+
+| 项 | 判断 |
+|---|---|
+| 需要改的文件 | **4 个**（`server.cpp`、`gguf_loader.cpp`、`dspark_mtp.cpp`、`dflash2_mtp.cpp`、`vision_encoder.cpp` = 5 个） |
+| 需要改的调用点 | **约 45 处**（socket 30 + mmap 10 + readlink 1 + dlopen 1 + 杂项） |
+| kernel 层改动 | **0**（`.hip` 无 POSIX 依赖） |
+| 核心引擎 `engine.cpp` | **0 改动**（184 KB，无 POSIX） |
+| 估算工作量 | **2-4 天**（socket 层占一半） |
+
+**为什么比我之前说的乐观**：
+
+- `engine.cpp`（最大的核心引擎，184 KB）**完全可移植**
+- 全部 18 个 `.hip` kernel **完全可移植**
+- 只剩 I/O 层：文件映射 + socket + 一个 `readlink`
+
+##### 但有三个真实风险
+
+**① Windows 版 HIP SDK 是否支持所有 kernel 特性**
+
+nib 用了 Wave32、`v_dot4_i32_i8`、`v_dot2_f32_f16`、WMMA、以及 `__builtin_amdgcn_wmma_*` 内建。这些是**编译器内建**，HIP SDK 的 clang 应该有，但**Windows 版是否完全一致需要实测**。
+
+参照：本机 `NOTES-local.md` 显示 llama.cpp 的 HIP 路径在 Windows + HIP SDK 6.4 上跑得通（`far mode`、融合 kernel 都在用），说明 Windows HIP 支持这套内建。但 nib 还用了 `scripts/spill_audit.sh` 依赖的 `llvm-readobj` / `llvm-objcopy`。
+
+**② `spill_audit.sh` 依赖的 LLVM 工具**
+
+nib 用 `llvm-objdump --resource-usage`、`llvm-readobj` 检查寄存器占用。**Windows 版 HIP SDK 是否带这些工具、输出格式是否一致**，需要验证。（`NOTES-local.md` §1.9 提到「ROCm 6.4 没有 `llvm-objdump --resource-usage`」，所以 nib 可能用了别的路径。）
+
+**③ 本机是 eGPU（OCuLink）**
+
+这是**独立于移植**的风险。nib 在原生 Linux + 直连 PCIe x16 上测。你的 eGPU 走 OCuLink（PCIe 4.0 x4），**带宽只有 1/4**。
+
+看 `NOTES-local.md` §J5：
+
+> `--moe-cache-mib` 是灾难：−71% ~ −72%。**原因**：全驻留走 VRAM（500 GB/s），一旦专家在 CPU 就要过 PCIe（~20 GB/s），而我们是 **eGPU**，PCIe 更差。
+
+**这意味着**：如果 nib 的移植版有任何 host↔device 往返（drafter 的 norm/rope、KV 传输），在 eGPU 上会被放大。
+
+##### 结论：可行，但先做一个最小验证
+
+**建议的验证顺序**（不要一上来就全改）：
+
+```bash
+# 阶段 1（半天）：验证 Windows HIP 能编译 nib 的 kernel
+#   只编译 .hip 文件，不链接宿主代码
+#   验收：spill_audit 或至少 0 error
+
+# 阶段 2（1 天）：移植 gguf_loader.cpp（mmap → CreateFileMapping）
+#   + 写一个最小 main：加载权重、打印 VRAM 占用
+#   验收：能加载 NVFP4 GGUF，VRAM 数字与 Linux 报告一致
+
+# 阶段 3（1-2 天）：移植 engine.cpp 的调用链
+#   engine.cpp 本身不用改，但它的输入（权重、配置）要走通
+#   验收：nib bench 能跑出 tok/s
+
+# 阶段 4（1 天）：移植 server.cpp（socket 层）
+#   验收：OpenAI API 能响应
+
+# 阶段 5：eGPU 性能验证
+#   验收：能否接近 186.8（预期打折，OCuLink 带宽是 x16 的 1/4）
 ```
 
-**唯一提到 Windows 的地方是 WSL2**：
+**阶段 1 和 2 只要一天半，就能判断这条路值不值得走完。**
 
-> WSL2 WDDM: `-c 196608` or `--cpu-embd`
+##### 与「改 llama.cpp」的对比
 
-意思是「在 WSL2 里跑时，因为 WDDM 显存管理限制，上下文要降到 196608 或开 `--cpu-embd`」。
-
-**旁证**：唯一那条 issue（来自 7900 XTX 用户）开头写「testing Nib on **Linux (not Windows)**, as asked on X」—— 说明作者在 X 上明确问过有没有 Windows 测试者。
-
-**WSL2 是否可行（未验证）**：
-
-| | 原生 Linux | WSL2 |
+| | 移植 nib | 优化 llama.cpp |
 |---|---|---|
-| 上下文 | 262,848 | **196,608**（WDDM 限制） |
-| 替代方案 | — | 开 `--cpu-embd` 省显存 |
-| 显存 | 完整 | WDDM 有额外开销 |
-| **eGPU（OCuLink）** | 支持 | **未知** ← 本机的额外风险 |
+| 工作量 | 2-4 天（到能跑）+ 未知（性能调优） | 持续数月 |
+| 上限 | 186.8（Linux 实测） | 未知，可能 160-180 |
+| 风险 | HIP 工具链、eGPU、无人维护 | 收益不确定 |
+| 可维护性 | **差**（你要自己维护一个 fork） | 好（跟上游） |
+| 能跑现有模型 | 只 Inkling 2 Mini | 全部 |
+
+**如果目标就是「这张卡上跑 Inkling 2 Mini 最快」**，移植 nib 是**更短的路径**。
+
+**如果还要跑别的模型、要跟上游、要长期维护**，llama.cpp 更合适。
+
+##### 附：WSL2 路线（作为对照）
+
+| | 原生 Linux | 原生 Windows（移植） | WSL2 |
+|---|---|---|---|
+| 上下文 | 262,848 | 262,848（理论） | **196,608**（WDDM 限制） |
+| 显存 | 完整 | 完整 | WDDM 有额外开销 |
+| eGPU | 支持 | **未知** | **未知** |
+| 工作量 | 0 | 2-4 天 | 0（但要装 ROCm in WSL） |
 
 本机是 **Windows + eGPU over OCuLink**，eGPU 在 WSL2 下的 ROCm 支持情况需要实测。
 
@@ -1978,24 +2050,120 @@ lossless DSpark MTP + Vision 加载，**23.08 GiB 总 app VRAM**。
 | 20 GB（7900 XT） | `mtp.safetensors`（**DSpark**） | 687 MiB |
 | 16 GB RDNA4（9070 XT） | `models/dflash2`（**DFlash2**） | **549 MiB** |
 
-**为什么大卡用 DSpark**（README 未明说，推断）：
+**为什么大卡用 DSpark —— 有一手实测（Issue #17）**
 
-1. **显存**：DFlash2 省 138 MiB。16 GB 卡要用 GSQ-RCO 2-3bit 才塞得下 262K KV，每 MB 都重要；24 GB 卡无所谓
-2. **保守性**：DSpark 是官方随模型发布的（`mtp.safetensors`），DFlash2 是第三方（`incoai/Inkling-2-Mini-DFlash2`）。默认用官方更稳
-3. **shortlist 优势**：nib 的 DSpark 带 32,834-token shortlist head，draft 步更便宜
+`vlidu` 在同款 RX 7900 XTX 上做了严格 A/B（**只改 `--mtp`**，其余完全相同，BetterBench 0.6.1，3 warmup + 20 passes）：
 
-**但 `NOTES-local.md` 的实测反过来 —— DFlash2 在本机（同款 7900 XTX）赢 8/9 格**：
+| 指标 | 结果 |
+|---|---|
+| **Decode** | 「没有有意义的差别」。DFlash2 单次 +1.6%，但 **DSpark 自己两次运行就差 1.2 tok/s**，在噪声内 |
+| **Prefill** | DFlash2 **一致地慢 3-4%**（2K 到 64K 每个深度），二次 DFlash2 运行复现；DSpark 复现自己的数字到 0.2% 内 |
+| **VRAM** | DFlash2 省 **0.14 GiB**（0.54 vs 0.68 GiB）。24GB 卡上空闲从 2.13 → 2.27 GiB |
+| **并发（c=2..8）** | 相等（噪声内） |
 
-| context | DSpark | DFlash2 |
-|---|---|---|
-| 65536 @2k | 88.9 | **111.6** |
-| 65536 @30k | 88.5 | **94.7** |
-| 131072 @100k | 59.0 | **77.5** |
-| 262144 @170k | 47.1 | **60.8** |
+原文结论：
 
-**结论**：nib 的推荐配置是「显存 + 保守」的权衡，不是「最快」的选择。**在本机上 DFlash2 更快**，nib 的选择不能直接套用。
+> On a 24 GB card where VRAM is not the constraint, DSpark looks like the better default here. The VRAM saving of DFlash 2 is probably more relevant on the 16 GB cards.
+
+**作者（Chromadera）的补充回复**：
+
+> Dflash is already supported in release 0.4.0
+> **also Dspark retains more lossless ability than dflash.**
+
+**⚠ 这与 `NOTES-local.md` 的实测矛盾**
+
+| context | DSpark | DFlash2 | 出处 |
+|---|---|---|---|
+| 65536 @2k | 88.9 | **111.6** | `NOTES-local.md` |
+| 65536 @30k | 88.5 | **94.7** | 同上 |
+| 131072 @100k | 59.0 | **77.5** | 同上 |
+| 262144 @170k | 47.1 | **60.8** | 同上 |
+
+**两边矛盾的三个可能原因**：
+
+1. **框架不同**：Issue #17 是 nib 引擎，你在 llama.cpp。两边的 drafter 集成方式不同（nib 的 DSpark 带 shortlist head，你的不一定）
+2. **配置不同**：Issue #17 是 `--slots 2 -c 200000`，你的是 `-np 1 -c 32768`
+3. **测量口径**：Issue #17 用 BetterBench（8 类别加权），你的笔记用散文总结 prompt
+
+**结论**：nib 上的结论**不能直接套到 llama.cpp**。但在 nib 上「DSpark 略优」，说明 DFlash2 的优势不是普适的 —— 它在你的 llama.cpp 上赢 8/9 格是**那个特定条件**下的结果。
+
+**对你的建议**：继续用你实测更快的那个（DFlash2），但**也测一下 Issue #17 的配置**（`-np 2 -c 200000`）看结论是否翻转。
+
 - 从 safetensors header 自动检测格式
 - 两者都用 adaptive confidence-threshold drafting（1–7 draft tokens/round）、精确 target 验证 + 回滚、**任意温度下的无损拒绝采样**
+
+### 8.3b nib 的 PR / Issue 全景（2026-12-01）
+
+**18 个条目：7 个 PR（3 已合并）+ 11 个 issue。** 全部与性能/兼容性相关，没有 Windows 相关。
+
+#### PR（7 个）
+
+| # | 状态 | 标题 | 作者 |
+|---|---|---|---|
+| 20 | **open** | Rebalance prefill WMMA fragment grids, free the fragment-loop barriers | MacArrow |
+| 18 | **open** | sparse: raise the context cap to the officially supported 1M tokens, size page-select by de... | messerli-wallace |
+| 16 | merged | Fix intermittent decode deadlock in `wo_c_fused_kernel` on gfx1100 | vnassar |
+| 15 | **open** | server: honour `tool_choice` and `response_format` | Mushmuch |
+| 13 | merged | Cap RelBias unroll to clear gfx1100 VGPR spills in sparse-global FA prefill | MacArrow |
+| 9 | closed | gfx1201 (RDNA4): tensor-core tile, CU-aware grid sizing, and measured R9700 results | messerli-wallace |
+| 4 | merged | perf: Extend prefix KV cache to multimodal prompts | igoraguiar |
+
+**三个 open PR 都值得关注**：
+
+- **#20**：prefill WMMA fragment grid 重平衡 + 释放 fragment-loop barrier → 可能提 prefill
+- **#18**：上下文上限提到 **1M**（当前 262,848）
+- **#15**：server 支持 `tool_choice` 和 `response_format`（OpenAI 兼容性）
+
+#### Issue（11 个）
+
+| # | 状态 | 标题 | 评论 |
+|---|---|---|---|
+| 19 | closed | sparse-meta q4 aborts the server once prompt exceeds `sparse_pages × 64` tokens (gfx1100) | 2 |
+| 17 | closed | **Nib 0.4.0 on RX 7900 XTX (24 GB): DSpark vs DFlash 2** | 3 |
+| 14 | **open** | Support for Strix Halo (gfx1151) | 4 |
+| 12 | **open** | [Feature Request] Support for gfx1103 (780M) | 5 |
+| 11 | closed | model: often getting stuck in reasoning loops | 2 |
+| 10 | closed | Intermittent decode hang with a queued request | 1 |
+| 8 | closed | RDNA4 (gfx1201) hardware report: 3,400 tok/s prefill at 230K on 32 GB R9700 | 2 |
+| 7 | closed | Question regarding quants | 1 |
+| 6 | closed | `spill_audit.sh` fails on ROCm 7.2.1 (VGPR spills in prefill WMMA attention) | **9** |
+| 5 | closed | RX7900XT actual numbers on real hardware | 6 |
+| 1 | closed | bench segfault (sparse 224) / hang (sparse 0), serve dies without `--mtp` | 5 |
+
+#### 从这些 PR/Issue 能学到的
+
+**① Issue #6（9 条评论，最有料）—— 工具链版本敏感**
+
+用户在 ROCm 7.2.1 上 `spill_audit.sh` 失败（VGPR spill），但**模型能加载能服务**。作者在 ROCm 7.2.4 上 back-to-back 对比验证后修了。
+
+**教训**：nib 的「零 spill」是**特定工具链下的结果**。ROCm 版本差一点，寄存器分配就变。
+
+**② Issue #14 / #12 —— 加 GPU 支持很简单**
+
+用户 `mandrav` 说 Strix Halo（gfx1151）支持「只需在 `CMakeLists.txt` 的 `_NIB_SUPPORTED_TARGETS` 加 `gfx1151`」。而且他已经在跑：
+
+```
+[InklingEngine] Ready! max_ctx=262144 slots=1 kv=q8_0 sparse_pages=0
+total_vram=19.18 GiB (weights=14.44 GiB, kv+scratch=4.75 GiB)
+```
+
+**教训**：架构门控是**白名单**，加一行就能试。这对你移植到 Windows 有参考价值 —— 门控逻辑在 `CMakeLists.txt`，不在 kernel 里。
+
+**③ Issue #19 —— q4 KV + sparse 的组合有 bug**
+
+`sparse-meta q4` 在 prompt 超过 `sparse_pages × 64` token 时 abort。
+
+**教训**：用大上下文时避开 `q4_0` KV + sparse 的组合。
+
+**④ Issue #11 —— 模型自己的问题，不是引擎的**
+
+「often getting stuck in reasoning loops」。这是 Inkling 2 Mini 的已知行为（`NOTES-local.md` §"Thinking is never fully off" 也记录了）。
+
+#### 一个观察：没有 Windows 相关条目
+
+18 个条目里，**零个提到 Windows 移植**。唯一的 Windows 字样是 Issue #1 里的「Linux (not Windows)」和 README 的 WSL2 提示。
+
+**说明**：社区里没人尝试过原生 Windows 移植。你要做的话是**第一个**。
 
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
