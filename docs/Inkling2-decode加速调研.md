@@ -2909,15 +2909,154 @@ MoE 有 128 个专家，**每个专家的权重幅度可能差几倍**。块级 
 
 **所以 Nib-Pack 的三个 GGUF 在本仓库里不可用** —— 想用要么 nib、要么 Arcan，要么自己给 llama.cpp 加 scale2 支持。
 
-##### 如果想让 llama.cpp 支持，改动量
+##### 让 llama.cpp 支持 Nib-Pack：比预想的简单
 
-| 项 | 工作量 |
+**原以为要改 NVFP4 反量化内核。查完代码后发现不用** —— llama.cpp 已经有「每专家一个 F32 scale」的完整机制。
+
+###### ① 数学前提：scale2 可以提到 dot product 外面
+
+NVFP4 的反量化是 `w = ue4m3(d) × e2m1(q)`（`vecdotq.cuh:334-365`）：
+
+```cpp
+const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
+sum += d * float(sumi);
+```
+
+**加了 scale2 之后**：`w = ue4m3(d) × scale2[expert] × e2m1(q)`。
+
+因为 `scale2` 对**同一个专家的所有权重都是同一个常数**，可以精确地提到求和外面：
+
+```
+Σ (w_i × scale2 × x_i) = scale2 × Σ (w_i × x_i)
+```
+
+**所以不需要动任何反量化 kernel** —— 在专家的**输出**上乘一次就行。
+
+###### ② 代码里已经有这个机制
+
+`ggml/src/ggml-cuda/ggml-cuda.cu:2538`：
+
+```cpp
+// The same for MUL_MAT_ID with one scale per expert: RESHAPE, REPEAT and GET_ROWS (by the ids) of the scales, then the MUL.
+static const ggml_tensor * ggml_cuda_get_mul_mat_id_scale(const ggml_tensor * reshape, const ggml_tensor * repeat,
+        const ggml_tensor * getrows, const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
+    ...
+    const ggml_tensor * scale = reshape->src[0];
+    if ((mm_node->src[0]->type != GGML_TYPE_NVFP4 && mm_node->src[0]->type != GGML_TYPE_F8_E4M3) || ...
+            || ggml_nelements(scale) != mm_node->src[0]->ne[2] ||      // ← 元素数 == 专家数
+            !ggml_are_same_shape(scale_node, mm_node)) {
+        return nullptr;
+    }
+    return scale;
+}
+```
+
+**逐条对上 Nib-Pack 的 scale2**：
+
+| 检查项 | 要求 | Nib-Pack scale2 |
+|---|---|---|
+| 权重类型 | `NVFP4` 或 `F8_E4M3` | ✅ NVFP4 |
+| scale 类型 | `F32` | ✅ F32 |
+| 连续 | `ggml_is_contiguous` | ✅ 一维 |
+| 元素数 | `== src[0]->ne[2]` | ✅ `[128]` = 专家数 |
+
+**而且这个机制要的图模式**（`RESHAPE → REPEAT → GET_ROWS(ids) → MUL`）正是能表达「每个专家乘自己的 scale」。
+
+`ggml-cuda.cu:2564` 的 `ggml_cuda_mul_mat_q_fusion_matches` 已经把它和 MoE 的 GLU 融合一起处理。
+
+###### ③ 三步改动
+
+**先给结论：整条路只剩「建图」这一步，kernel 全部已就绪。**
+
+| # | 改什么 | 文件 | 难度 |
+|---|---|---|---|
+| **1** | GGUF 加载时把 `blk.{i}.ffn_{gate_up,down}_exps.scale` 声明成模型张量 | `src/llama-model.cpp` / `src/llama-arch.cpp` | **低** |
+| **2** | Inkling 2 的 MoE 图里，`MUL_MAT_ID` 之后加 `reshape → repeat → get_rows(ids) → mul` | `src/models/inkling2.cpp` | **低** |
+| **3** | ~~确认定制 kernel 是否兼容~~ | — | ✅ **已实现，见下** |
+
+###### ④ 第 3 步的核实结果：定制 kernel 已经支持
+
+原本担心 Inkling 的 `ink2_moe_f16` 会绕过通用融合。**查了代码，它已经内建支持。**
+
+`ggml/src/ggml-cuda/inkling2-fused.cu`：
+
+```cpp
+bool ggml_cuda_ink2_moe_f16_supported(const int device, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, const ggml_tensor * x_scale, const bool situ) {
+    ...
+    if (x_scale && (x_scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_scale) ||
+                    ggml_nelements(x_scale) != n_experts)) {
+        return false;
+    }
+    return true;
+}
+```
+
+**`x_scale` 就是 per-expert scale，条件正好是 `F32 + 连续 + nelements == n_experts`。**
+
+而 `ggml-cuda.cu:5155` 的匹配器注释直接写明：
+
+```cpp
+// MUL_MAT_ID(gate_up) [RESHAPE, REPEAT, GET_ROWS, MUL (per-expert scale)], VIEW(gate),
+// then the SITU pattern on the two halves of that projection
+```
+
+`ggml_cuda_ink2_match_moe_situ`（`ggml-cuda.cu:5156-5182`）里：
+
+```cpp
+const ggml_tensor * gu      = mm;
+const ggml_tensor * x_scale = nullptr;
+int j = i + 1;
+if (i + 5 < cgraph->n_nodes && nd[1]->op == GGML_OP_RESHAPE && nd[2]->op == GGML_OP_REPEAT &&
+        nd[3]->op == GGML_OP_GET_ROWS && nd[4]->op == GGML_OP_MUL) {
+    x_scale = ggml_cuda_get_mul_mat_id_scale(nd[1], nd[2], nd[3], nd[4], mm);
+```
+
+**而且 `ggml_cuda_ink2_match_moe_down` 也有 `x_scale`** —— down 投影同样支持。
+
+**所以整条链是通的**：
+
+```
+图里建 4 个节点（RESHAPE/REPEAT/GET_ROWS/MUL）
+  → match_moe_situ / match_moe_down 识别并折叠
+  → ink2_moe_f16 收到 x_scale
+  → kernel 内部对每个专家的输出乘 scale2
+```
+
+**唯一要做的是「图里把这 4 个节点建出来」** —— 因为现有模型（UD-Q4_K_XL 等）没有 per-expert scale，所以现在不会建。
+
+**工作量修正：1-2 天，不是 3-5 天。**
+
+###### ⑤ 为什么这条路值得走
+
+| 理由 | 数据 |
 |---|---|
-| GGUF 加载时读 `blk.*.ffn_*_exps.scale` | 低（额外张量） |
-| NVFP4 dequant 内核加一个 per-expert 乘数 | 中（要改 MoE 的 dequant 路径） |
-| MoE GEMV/WMMA 内核传入 scale2 指针 | 中 |
+| **质量好 3 倍** | Nib-Pack `NVFP4-Mixed` KLD **0.0033** vs 你现在 `UD-Q4_K_XL` **0.0107** |
+| **模型更小** | `NVFP4-All` **14.52 GiB** vs 你 16.42 GiB（少读 13%） |
+| **kernel 已就绪** | `ink2_moe_f16` 的 `x_scale` 参数已存在，匹配器已写 |
+| **数学精确** | scale2 提出去是恒等变换，不引入误差 |
+| **验证有参照** | nib 的 `verify_nvfp4_repack`（`repack_soa.hip:314`）可做 bit-exact 对照 |
 
-**难度不大**，但需要动 ggml 的 NVFP4 反量化路径，且要保证 bit-exact 验证（nib 有 `verify_nvfp4_repack` 可参考）。
+###### ⑥ 验收方法
+
+```bash
+# 1. 加载 Nib-Pack 的 NVFP4-All，确认没有 "unknown tensor" 报错
+# 2. 同一个 prompt，对比新老格式的输出 token（应完全一致或极接近）
+# 3. 用 llama-perplexity 对比 KLD
+#    验收：接近 nib 报告的 0.00529（NVFP4-All）或 0.0033（Mixed）
+# 4. 测 decode 速度
+#    验收：同尺寸下比 UD-Q4_K_XL 快（因为少读 13%）
+```
+
+###### ⑦ 一个更省事的替代方案
+
+**如果只想验证质量提升，不想改代码**：用 `ggml-org` 的 `IQ4_NL`（16.42 GiB，KLD 0.0095）替代你现在的 `UD-Q4_K_XL`（16.42 GiB，KLD 0.0107）。
+
+- 同尺寸，KLD 略好
+- **llama.cpp 直接能加载**
+- 且 Arcan 测过它 **150.68 tok/s 非投机**，可以直接对比你的 89.4
+
+**这是零改动、一天内能做完的验证**，能先回答「kernel 差距到底有多大」，再决定要不要投入 scale2 的 1-2 天。
 
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
