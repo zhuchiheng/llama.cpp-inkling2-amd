@@ -2523,6 +2523,218 @@ Arcan 是「Vibecoded」，As 是 6 星。**它的 158.94 需要在你机器上�
 
 **这是最快、最便宜的验证** —— 不需要改任何代码。
 
+#### 8.3e.5 Arcan 的带宽技术分解（82% 是怎么做到的）
+
+Arcan 的 256k 剖析（10 ns 硬件时钟）：
+
+| 阶段 | 时间 | 占比 | 带宽 |
+|---|---:|---:|---|
+| `Q4FAR8`（8× 全局 KV4 扫描 + merge） | 3.21–3.26 ms | 32.5% | 内层扫描 **772 GB/s（101% 裸显存，靠 L3）** |
+| `LOOP24`（24× 融合循环尾） | 1.86–1.87 ms | 18.8% | |
+| `PLAIN24`（24× 融合非循环尾） | 1.70–1.72 ms | 17.2% | |
+| `LOCAL40`（40× 融合 QKV + SWA-1024） | 1.51 ms | 15.2% | `qkv` 1.19 ms（**754 GB/s**） |
+| `LM Head + Argmax`（200,058） | 0.64 ms | 6.4% | **761 GB/s（99.6%）** |
+| `Global QKV + Near8` | 0.33 ms | 3.3% | |
+| `PrepPass` | 0.05 ms | 0.5% | |
+| Graph dispatch + WDDM sync + embed0 | ~0.55 ms | 5.6% | |
+| **总计（6.17 GB 流量）** | **9.85–9.89 ms** | 100% | **626.6 GB/s（82.0%）** |
+
+**七项技术叠加**：
+
+##### ① 非临时加载 + 保护 Infinity Cache（最关键）
+
+README 原文：
+
+> 128B-coalesced **non-temporal** scale loads into double-buffered LDS (**preserving the 80 MB Infinity Cache for weights**)
+
+**做法**：量化 scale 用 NT 加载（绕过 L2），**故意不让它们占缓存**，把 80 MB Infinity Cache 全留给权重。
+
+**为什么关键**：模型有 **48 次层访问**，会反复读同样的权重。权重留在 L3，第二次访问就是 L3 命中而不是 DRAM。
+
+**这也解释了那个 >100% 的数字**：`Q4FAR8` 内层扫描 **772 GB/s = 101% 裸显存** —— 101% 不是错误，是 L3 承担了一部分流量。
+
+##### ② 双缓冲 LDS
+
+算当前 tile 时预取下一个，隐藏延迟。
+
+##### ③ 256-token 动态 work-stealing tile
+
+页对齐，任务动态分配，避免 CTA 间负载不均。
+
+##### ④ 常驻 168-block 协作尾（persistent kernel）
+
+> Persistent 168-block cooperative tails fuse **`W_o → post-conv → depth_read → Q8 loop controllers → Q8 router → Gate/Up → SiTU → Down → next-layer depth_read`**
+
+**7 个阶段一个常驻 kernel**，跑 24 次。省掉 launch 开销，中间结果不落显存。
+
+##### ⑤ 融合 QKV + attention
+
+> `fused_qkv_global_near_q4_decode`（**126-block**）和 local 的 **84-block** kernel
+
+**刚写进 KV 的数据还在寄存器/LDS 里时，attention 就读它。** 不用绕一圈显存。
+
+##### ⑥ 零拷贝 + GPU 侧 argmax
+
+> zero-copy `hipHostMallocMapped` step input + **on-GPU 200k-vocab argmax** readout（no per-step `graph_input` kernel launch or D2H `hipMemcpyAsync`）
+
+**每步不把 200k 词表的 logits 传回主机**，GPU 上算完 argmax 只传一个 int。
+
+##### ⑦ 按上下文自适应 split
+
+`INKLING_Q4_FAR_SPLITS`：**21**（≤64k）、**42**（≤128k）、**36**（>128k）。按深度换切分数量。
+
+##### 哪些能搬到 llama.cpp
+
+| 技术 | 可移植 | 难度 |
+|---|---|---|
+| **NT 加载 + 保 Infinity Cache** | ✅ **最有价值** | 中（改 kernel load 修饰符） |
+| 融合 QKV + attention | ✅ | 中（加 `match_*`） |
+| GPU 侧 argmax（不传 logits） | ✅ | 低（`--backend-sampling` 已有部分） |
+| 双缓冲 LDS | ✅ | 中 |
+| 动态 work-stealing tile | ✅ | 中 |
+| 常驻 7 阶段融合尾 | ❌ 与 ggml 图调度冲突 | 高 |
+
+**最值得研究的是第一条** —— `NOTES-local.md` §1.3 列了 `MUL_MAT bf16` 238 us、`q8_0` 23.5%，但**没有一项提到缓存行为**。
+
+**Arcan 说明：在 RDNA3 上「读多少」和「读得多快」是两件事，中间隔着 80 MB Infinity Cache。**
+
+#### 8.3e.6 迭代状态：**没有在快速迭代**
+
+| 项 | Arcan | 对照 nib |
+|---|---|---|
+| **提交数** | **2** | 40+ |
+| 创建 | 2026-11-25 | — |
+| 最后推送 | **2026-11-29**（2 天前） | 2026-12-01（当天） |
+| **Issue / PR** | **0 / 0** | 11 / 7 |
+| Fork | **0** | 7 |
+| Star | 6 | 55 |
+| 分支 | 只有 `main` | 多分支 |
+| 订阅者 | 1（大概就作者） | — |
+
+**两个 commit 都是巨型 dump**：
+
+| commit | 日期 | 规模 |
+|---|---|---|
+| `6046da44` 首次发布 | 11-25 | **+24,957 行**，31 文件 |
+| `46cdfb99` v0.2.0 | 11-29 | **+19,765 / −3,375**，17 文件 |
+
+**之后 2 天零活动、零 issue、零 fork。**
+
+**含义**：
+
+| | |
+|---|---|
+| **好消息** | 代码只有 371 KB，全自包含，出问题能自己查 |
+| **坏消息** | 崩了没人修；没有社区验证；2 个 commit 意味着**没经过迭代打磨** |
+| **配合「Vibecoded with Gemini」** | AI 生成 + 人工，**无第三方审查** |
+
+**对比 nib**：40+ commit、18 个 issue/PR、7 个 fork，社区在报 bug、提 PR（#16 修死锁、#13 修 spill、#18 加 1M）。**nib 是活的，Arcan 是快照。**
+
+**所以怎么用**：
+
+| 用途 | 建议 |
+|---|---|
+| 想知道「这张卡上限在哪」 | ✅ 可以 |
+| 想验证 llama.cpp 是否还有空间 | ✅ 可以 |
+| 日常跑推理 | ⚠️ 先跑够久，看会不会崩 |
+| 依赖它做长期方案 | ❌ 不建议 |
+
+#### 8.3e.7 KV 量化对比：同一个改动，两边结论相反
+
+##### Arcan 的 KV 量化结构
+
+`kernels/inkling_decode.h:47`：
+
+```c
+enum inkling_kv_type {
+    INKLING_KV_Q8 = 0,
+    INKLING_KV_Q4 = 1,
+};
+```
+
+**只有两档，但按层类型分开用**：
+
+| 层类型 | 数量 | KV 格式 | 开关 | 默认 |
+|---|---|---|---|---|
+| **全局 attention** | 8 层 | **Q4 或 Q8**（页式，2048 token/页） | `--kv-type` / `INKLING_KV_TYPE` | q8 |
+| **局部 SWA**（window=1024） | 40 层 | **Q8 或 FP16** | `INKLING_LOCAL_Q8` | **1（Q8）** |
+
+**所以不是「能不能开」—— 默认就开着**，连 SWA 层都量化了。
+
+##### Q4 的具体格式（从源码算）
+
+`inkling_decode.hip.cpp:5111-5114`：
+
+```c
+constexpr int kv_q4_page_tokens = 2048;
+constexpr size_t kv_q4_page_bytes = kv_q4_sc_offset + kv_heads * 2048 * 4 * sizeof(__half);
+static_assert(kv_q4_page_bytes == 1179648u && (kv_q4_page_bytes % 4096) == 0);
+```
+
+- **4 bit/element，32 元素一块，每块一个 FP16 scale**（对称、无 zero-point，类似 `q4_0`）
+- 2048 token 一页 = **1,179,648 字节**（K 或 V 单侧）
+- 折算：**8 个全局层合计约 9 KB/token**
+
+**Q8** 同结构：**8 个全局层合计约 17 KB/token**。
+
+**这个数和 `NOTES-local.md` 对上**：
+
+> the 8 global layer applications keep a full F16 cache of **32.8 KB per token**，2 GiB per 65536 tokens（**q8_0: 17.4 KB per token**）
+
+**Arcan Q8 = 17.0 KB/token，你 q8_0 = 17.4 KB/token。基本一致。Q4 就是它的一半。**
+
+##### ⚠ 核心矛盾：q4 KV 在你那儿更慢，在 Arcan 那儿更快
+
+**`NOTES-local.md` 的实测**：
+
+> | KV q4_0 for both K and V at 65536 | **81.12 vs 84.50 tok/s -- reading less is slower** |
+
+**Arcan 的实测**（同一张卡系列、同一模型）：
+
+| 上下文 | Decode q4 | Decode q8 | q4 优势 |
+|---|---:|---:|---:|
+| 16 | 158.94 | 158.60 | ~0 |
+| 32k | **141.81** | 134.78 | **+5%** |
+| 64k | **133.72** | 121.58 | **+10%** |
+| 128k | **120.32–121.89** | 102.30 | **+19%** |
+
+**上下文越长，q4 优势越大（最多 +19%）。**
+
+##### 为什么结论相反
+
+**因为两者的带宽利用率差 5 倍。**
+
+| | 带宽利用率 | 减 KV 字节的后果 |
+|---|---:|---|
+| **本机 llama.cpp** | **153 / 909 = 17%** | 不在带宽瓶颈上，**减了也没用**，多一次解压反而亏 |
+| **Arcan** | **626.6 / 764.1 = 82%** | 就在带宽墙上，**每省一个字节都是净赚** |
+
+`NOTES-local.md` §1.4 自己解释了本机的情况：
+
+> 时间在 **MoE gather** —— 每层 128 个专家取 8 个，每个从 VRAM 不同位置读
+
+**本机是随机读延迟问题，不是带宽饱和问题。** 所以「读更少」不帮忙。
+
+**Arcan 已经把 MoE 读到 100% 裸显存了**（`Q4FAR8` 772 GB/s = 101%，靠 L3），所以它到了「字节数决定速度」的状态，q4 才有意义。
+
+##### 质量：Arcan 的 q4 几乎无损
+
+> **Parity（32k 对比未改参考实现）**：`kv=q4` **`cos=0.9999901`，`32/32` 精确 token**；`kv=q8` `cos=0.9999991`，`32/32` 精确
+
+**q4 在 32k 上下文 32 个 token 全部精确匹配。** 比预期好 —— 可能因为对称 Q4 + FP16 scale，且只用在全局层。
+
+##### 对本机的三点借鉴
+
+「开 KV 量化」这件事本机已经做了（`-ctk q8_0 -ctv q8_0` / `-ctk q8_0 -ctv q4_0`）。**值得借鉴的是结构**：
+
+| 点 | Arcan | 本机 |
+|---|---|---|
+| **按层类型分别量化** | 全局 Q4 + 本地 Q8 | 全部统一（SWA 缓存小，影响不大） |
+| **K/V 同档** | 一个 `--kv-type` 管 K 和 V | K/V 分开（更灵活） |
+| **页式分配** | 2048 token/页，页对齐 | ggml 的 KV 分块 |
+
+**但真正的结论是**：**把带宽利用率从 17% 提到 80%+，比在 17% 上调 KV 量化有价值得多。**
+
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
 HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
