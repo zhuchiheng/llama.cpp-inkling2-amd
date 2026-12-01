@@ -987,10 +987,22 @@ So the honest reading of the profile is that **the table ranks launches, not wor
 cross-check are the ones where a standalone measurement agreed: `CONT` (its bytes and its rate match) and the
 attention ops (their per-key cost is in line). `FUSED SIGMOID x8` does not survive it.
 
-**The open question is now a different one**: 48 waits of about 2.7 ms each is 126 ms of the 752 ms graph, and whatever
-the GPU is waiting for is worth 17 %. Since the events show the kernel is fast, the wait is in front of the launch, so
-the next measurement is on the op before it (`MUL_MAT f32 k2304 n128`, the router matmul, booked at 118.5 us) or on
-the MoE expert product that feeds the whole layer. Neither has been instrumented with events yet.
+**Narrowed again, and this is where the tools run out.** An event pair per launch (`GGML_CUDA_INK2_EVT_OP=1`, no
+synchronize in the hot path) also reads 2,752 us for this launch, so the time is real GPU-observed time and not a stamp
+artefact. But the work inside it is not: an event pair around `ggml_cuda_op_topk_moe` itself reads 101 / 106 / 59 / 106 /
+90 us, and the fallback path of that function never runs. The host side between the two launch events was the other
+candidate: `ggml_cuda_try_fuse` averages **4.2 us** over 33,834 calls (`INKLING2_FUSE_TIME=1`, reverted) with a single
+33 ms outlier at the first CONCAT, so the matcher is not it either.
+
+So about 2.6 ms per router launch sits between two events, in a launch that costs 100 us, with no host function and no
+kernel accounting for it. That is the point where a stream-level tracer stops being able to answer the question: the
+gap is either GPU idle that an event pair still reports (because both events are stream-ordered and the second one waits
+for a queue slot) or an artefact of `cudaEventRecord` on this runtime, which the numbers hint at: the event mode makes
+the whole graph read 434 ms against 363 ms for the stamp mode, 71 ms of overhead over 2,266 events.
+
+**Practical consequence**: treat the per-op table as a ranking of launches, not of work, and do not spend more time on
+an entry whose standalone measurement disagrees. For this model the entries that survived are the attention ops and
+CONT; `FUSED SIGMOID x8` did not, and the honest status of the 126 ms is *unexplained, probably measurement overhead*.
 
 ## What did not help
 
