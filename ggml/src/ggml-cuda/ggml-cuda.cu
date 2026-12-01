@@ -7123,6 +7123,7 @@ struct ggml_cuda_ink2_evt_group {
     int    graphs   = 0;
     double total_us = 0.0;
     double stamp_us = 0.0;
+    double first_us = 0.0; // the first launch of each graph, which waits for the host to queue the graph
     std::map<std::string, double> sum_us;
     std::map<std::string, long>   count;
 };
@@ -7136,6 +7137,7 @@ struct ggml_cuda_ink2_evt_data {
     int    n_nodes  = 0;
     int    last_i   = INT_MAX;
     int    resolved = 0;
+    int    n_graphs = 0;             // graphs closed so far, for GGML_CUDA_INK2_TRACE_GRAPH
     double us_per_tick = 0.01;
     std::map<int, ggml_cuda_ink2_evt_group> groups;
 };
@@ -7146,8 +7148,9 @@ static void ggml_cuda_ink2_evt_print(const std::map<int, ggml_cuda_ink2_evt_grou
             continue;
         }
         const double n = g.second.graphs;
-        fprintf(stderr, "ink2 evt: graph of %d nodes: %d graphs, %.1f us per graph (stamp cost %.2f us, subtracted)\n", g.first,
-            g.second.graphs, g.second.total_us / n, g.second.stamp_us / n);
+        fprintf(stderr, "ink2 evt: graph of %d nodes: %d graphs, %.1f us per graph (stamp cost %.2f us, subtracted; "
+            "first launch %.1f us, not in the table)\n", g.first,
+            g.second.graphs, g.second.total_us / n, g.second.stamp_us / n, g.second.first_us / n);
         std::vector<std::pair<double, std::string>> v;
         for (const auto & kv : g.second.sum_us) {
             v.push_back({ kv.second, kv.first });
@@ -7219,7 +7222,6 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
     if (st.n_used <= 2 || st.n_used >= st.n_slots) {
         return;
     }
-    st.keys[st.n_used - 1] = ggml_cuda_ink2_trace_state().cur;
     ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, st.n_used);
     CUDA_CHECK(cudaMemcpyAsync(st.hbuf.data(), st.dbuf, (st.n_used + 1) * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -7229,14 +7231,48 @@ static void ggml_cuda_ink2_evt_close(cudaStream_t stream, const int print_at) {
     for (int k = 2; k < st.n_used; ++k) {
         stamp = std::min(stamp, (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick);
     }
-    for (int k = 2; k < st.n_used; ++k) {
+    // the first launch of a graph waits for the host to finish queueing the graph: the spin kernel only covers part of
+    // it, and the rest lands in the delta of that launch. It is counted apart (st.first_us) so that an op that happens
+    // to run first is not reported as slow.
+    for (int k = 3; k < st.n_used; ++k) {
         const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
         g.sum_us[st.keys[k]] += us;
         g.count[st.keys[k]]  += 1;
         g.total_us           += us;
     }
+    g.first_us += (double) (st.hbuf[3] - st.hbuf[2]) * st.us_per_tick - stamp;
     g.stamp_us += stamp;
     g.graphs++;
+
+    // GGML_CUDA_INK2_TRACE_GRAPH=n: print the histogram of that single graph, one entry per launch, in execution order.
+    // The per-node-count averages above mix every graph that happens to have the same node count, which is what made a
+    // 6.8 ms per call appear on FUSED RMS_NORM x2 (a norm of 2304 x 1536 is 35 us of traffic). This prints one graph as
+    // it ran, so an entry can be attributed to a launch instead of to an average.
+    static const int only_graph = []() { const char * e = getenv("GGML_CUDA_INK2_TRACE_GRAPH"); return e ? atoi(e) : 0; }();
+    if (only_graph > 0 && ++st.n_graphs == only_graph) {
+        std::map<std::string, std::pair<double, long>> one;
+        double total = 0.0;
+        for (int k = 3; k < st.n_used; ++k) {
+            const double us = (double) (st.hbuf[k + 1] - st.hbuf[k]) * st.us_per_tick - stamp;
+            one[st.keys[k]].first  += us;
+            one[st.keys[k]].second += 1;
+            total += us;
+        }
+        const double first = (double) (st.hbuf[3] - st.hbuf[2]) * st.us_per_tick - stamp;
+        std::vector<std::pair<double, std::string>> v;
+        for (const auto & kv : one) {
+            v.push_back({ kv.second.first, kv.first });
+        }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "ink2 graph %d: %d nodes, %.1f us, %d launches (first launch %.1f us, not in the table)\n",
+            only_graph, st.n_nodes, total, int(st.n_used) - 3, first);
+        for (const auto & e : v) {
+            const long c = one.at(e.second).second;
+            fprintf(stderr, "ink2 graph %d: %7.1f us %8.2f us each  %s\n", only_graph, e.first, e.first / c, e.second.c_str());
+        }
+        fflush(stderr);
+    }
+
     if (++st.resolved == print_at && print_at > 0) {
         ggml_cuda_ink2_evt_print(st.groups);
     }
@@ -7283,11 +7319,12 @@ static void ggml_cuda_ink2_evt_tick(ggml_backend_cuda_context * cuda_ctx, const 
         ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, 0);
         ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, 1);
         st.n_used = 2;
-    } else if (st.n_used > 2) {
-        st.keys[st.n_used - 1] = ggml_cuda_ink2_trace_state().cur;
     }
     st.last_i = i;
     if (st.n_used < st.n_slots - 1) {
+        // the key was set by ggml_cuda_ink2_trace just before this call, so the delta that starts at this stamp belongs to
+        // the op being dispatched now
+        st.keys[st.n_used] = ggml_cuda_ink2_trace_state().cur;
         ggml_cuda_ink2_stamp_kernel<<<1, 1, 0, stream>>>(st.dbuf, st.n_used);
         st.n_used++;
     }
@@ -8401,9 +8438,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                ggml_cuda_ink2_trace_tick(cuda_ctx, cgraph, i);
+                // the trace key has to be set before the stamp: the delta from this stamp to the next one is the GPU time of
+                // this op, so the slot has to carry this op's key (setting it afterwards put one op's cost on another op's
+                // name, which made FUSED CONCAT x10 report 62 ms a call and FUSED RMS_NORM x2 6.8 ms)
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 ggml_cuda_ink2_trace(cgraph, i, nodes_to_skip);
+                ggml_cuda_ink2_trace_tick(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG

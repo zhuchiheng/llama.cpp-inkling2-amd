@@ -892,6 +892,32 @@ three separate diagnostics inside `ggml_cpy_scalar_cuda` printed nothing. And th
 dequantization false positive: check the arithmetic of a rate before believing it, because a rate built on the wrong
 byte count invents a target that does not exist.
 
+## The per-op tracer was off by one, and that is why it lied (2026-12-01)
+
+Every profile of a prompt graph in this file so far was taken with `GGML_CUDA_INK2_TRACE=3`, and every one of them
+carried an impossible number: `FUSED RMS_NORM x2` at 6.8 ms a call when the traffic of a 2,304 x 1,536 norm is 35 us,
+`MUL_MAT bf16 k2304 n24` at 4,510 us a call at 0.04 TFLOPS, `FUSED CONCAT x10` at 62 ms a call. The tell was that the
+impossible number moved between runs: the same 12,546-node graph put 5 ms a call on `MUL_MAT bf16` in one run and on
+`FUSED RMS_NORM x2` in the next.
+
+**The cause is an off-by-one in the key, not the stamps.** `ggml_cuda_ink2_trace_tick` stamps slot `n` before the op is
+dispatched, and the delta from stamp `n` to stamp `n+1` is that op's GPU time. But the key was written to slot `n-1`,
+from `trace_state().cur`, which still held the *previous* op: the dispatch order was `trace_tick` (stamp) then `trace`
+(set the key), so the key always trailed one op behind the time it was attached to. Whichever op happened to be slow
+therefore had its cost filed under its predecessor, and which predecessor depended on where the long delta landed.
+
+The fix is two lines and both halves are needed: `ggml_cuda_ink2_trace` now runs before `ggml_cuda_ink2_trace_tick`, and
+the tick writes `keys[n_used] = cur` (its own slot) instead of `keys[n_used - 1]`. Measured on the same graph three
+times, `FUSED RMS_NORM x2` now reads **150.8 / 151.3 / 150.6 us** per call where it read 105 / 5,341 / 163 before.
+
+**What is still wrong**, so the next reader does not trust the table completely: the graph total is still unstable
+(663 / 1,227 / 406 ms for the same 12,546 nodes) and the largest entry of a graph still drifts between runs, which
+points at the first launches of a graph absorbing the `cudaStreamSynchronize` inside `evt_close`. `first_us` now counts
+the first launch apart and `GGML_CUDA_INK2_TRACE_GRAPH=n` prints a single graph on its own, but a profile should be taken
+from a graph in the middle of a prompt and cross-checked against the wall clock before anything is concluded from it.
+The one number that did survive this check is the relative weight of the ops within a graph, which is what the earlier
+sections used.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
