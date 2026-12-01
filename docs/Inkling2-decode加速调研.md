@@ -15,7 +15,7 @@
 
 - [0. 结论摘要](#0-结论摘要)
 - [1. 本机现状：钱花在哪](#1-本机现状钱花在哪)
-- [2. 立刻能试的（不改代码）](#2-立刻能试的不改代码)
+- [2. 立刻能试的（不改代码）](#2-立刻能试的不改代码)（含 hot31k drafter、无损采样、n-gram）
 - [3. 需要改代码的](#3-需要改代码的)
 - [4. 基础 kernel 的隐藏空间](#4-基础-kernel-的隐藏空间)（含「移植 nib kernel 值不值得」）
 - [5. 接受率：跨方案的核心变量](#5-接受率跨方案的核心变量)
@@ -66,7 +66,7 @@ bool probabilistic = false; // sample the draft and verify by rejection, instead
 |---|---|---|---|---|---|
 | **P0** | `--spec-draft-sampling probabilistic` | 接受率 66.2% → ? | 无 | 代码已核实，完整实现 | §2.1 |
 | **P0** | **换 hot31k 降维 drafter** | 混合 prompt +6.3%（他人实测） | 低（只换文件） | **仓库已支持 `d2t`** | **§2.0** |
-| **P1** | 五种 ngram 逐个测 | 未知 | 无 | 你只试过一种 | §2.2 |
+| **P1** | **五种 ngram 逐个测 + 扫 `ngram-mod` 参数** | 未知，**打平线只需 20% 接受率** | 无 | Strata 的「无效」结论不适用（验证行成本差 4 倍） | **§2.2** |
 | **P1** | **自造中文/代码词表** | 未知，可能超过 +6.3% | 低 | 脚本已给 | **§2.0.4** |
 | **P2** | 修 `mix_rows` 非融合路径 | 验证批 −1~2 ms/token | 低 | 代码已核实 | §3.1 |
 | **P3** | 按 66.2% 重算 A 组经济性 | 决定后续优先级 | 无 | 原分析基于 37.9% | §3.11 |
@@ -461,7 +461,9 @@ if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
 
 **验收标准**：`--temp 1.0` 下接受率能否从 66.2%（当前 DSpark 配置）提升。如果提到 75%+，按算术 136 → 155+；如果能到 78.9%（DFlash2 在计数 prompt 上的水平，见 §5.1），直接到 160+。
 
-### 2.2 五种 ngram 逐个测（你只试过一种）
+### 2.2 n-gram 投机：五种实现 + 一个重要的数据陷阱
+
+#### 2.2.1 五种类型
 
 `speculative.cpp:84-88`：
 
@@ -477,18 +479,145 @@ if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
 
 > 投机类型 | dspark / ngram / 混合 | **dspark 单独** | 混合更差（117.8）
 
-**问题是：你测的是哪个 ngram？** 五种实现差异很大：
+**问题是：你测的是哪个 ngram？** 五种实现差异很大。
 
-- `ngram-simple`：最简单的 n-gram 匹配
-- `ngram-map-k` / `ngram-map-k4v`：带 key 映射
-- `ngram-mod`：**`n_match = 24`，`n_max = 64`，`n_min = 48`**（`common.h`）—— **大块**投机
-- `ngram-cache`：缓存式
+#### 2.2.2 ⚠ 一个关键的数据陷阱：`ngram-mod` 的 126.6 tok/s 不是 llama.cpp 的
 
-**`ngram-mod` 的默认值很特别**：`n_min = 48` 意味着每轮至少投 48 个 token。这是**为代码复制场景**设计的（大量重复内容），和通用 ngram 不是一个东西。
+`NOTES-local.md` §G6 里那段数据**属于 RustingStrata（Vulkan），不是 llama.cpp**：
 
-**动作**：逐个测五种，特别是 `ngram-mod`。用你的代码场景（改代码、引用）而不是通用文本。
+> `--spec-type ngram-mod --spec-draft-n-max 8` → **126.6 tok/s**，不需要 drafter 文件。
+> 但真实不重复文本上它是 80.7（对 81.2 基线，约等于无效）；DSpark 在同条件 29.3（更差）。
+
+同一节的上下文明确是 Strata：
+
+> **新判据**：一个被验证的行成本 ≈ **0.84 个解码 token**（llama.cpp 约 **0.2**）。
+> 打平需要接受率 ≈80%，与 draft 长度无关。**差距是 4 倍的验证行成本，不是 draft 质量。**
+
+**这是本次调研最重要的一个澄清**：
+
+| | Strata（Vulkan） | llama.cpp（HIP） |
+|---|---|---|
+| 验证行成本 | **0.84 个 decode token** | **0.2 个** |
+| 打平所需接受率 | ~80% | **~20%** |
+| `ngram-mod` 结果 | 126.6（bench 段落）/ 80.7（真实文本） | **未测** |
+
+**推论**：Strata 上 `ngram-mod` 「真实文本无效」是因为它的验证行贵 4 倍。**在 llama.cpp 上打平线只要 20% 接受率，`ngram-mod` 很可能有效。**
+
+这个区别决定了 §2.2 该不该做 —— **该做，而且优先级比我之前判断的高。**
+
+#### 2.2.3 各实现的机制（读代码）
+
+**`ngram-mod`**（`speculative.cpp:2723-2880`）—— 最值得试的一个：
+
+- 哈希表索引 n-gram，**4M 槽位**（`mod(n_match, 4*1024*1024)`）
+- 默认 `n_match = 24`、`n_max = 64`、`n_min = 48`
+- `begin()` 把整个 prompt 的 n-gram 灌进表
+- `draft_one()` 用最后 `n` 个 token 查表，命中就连续往外吐
+- **占用率超过 25% 会自动 reset**（`f_thold = 0.25`）
+- **`n_match < 16` 会警告「质量可能差」**（引用上游 PR #19164）
+
+关键代码：
+
+```cpp
+// 每 32 token 增量灌表
+if (sinfo.i_last + 32 < cur_len) {
+    for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
+        mod.add(prompt.data() + i);
+    }
+    sinfo.i_last = cur_len - n;
+}
+
+// 连续查表往外吐
+for (int i = 0; i < params.n_max; ++i) {
+    const llama_token token = mod.get(result.data() + i);
+    if (token == common_ngram_mod::EMPTY) {
+        if (i < params.n_min) { result.clear(); return; }   // 不足 n_min 就放弃
+        result.resize(n + i);
+        break;
+    }
+    result[n + i] = token;
+}
+```
+
+**`n_min = 48` 的含义**：一次要吐出至少 48 个 token 才提交，否则整轮放弃。**这是为代码复制场景设计的** —— 通用对话里很少能连续命中 48 个。
+
+**`ngram-simple`**（`2624-2668`）—— 最简单，无状态：
+
+```cpp
+void begin(...) override { /* noop */ }
+bool process(...) override { /* TODO: implement */ return true; }
+void draft(...) override { *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last); }
+```
+
+**`process()` 是空实现**（TODO），说明它不从 target 的实际输出学习，只用 prompt。这是它效果差的结构性原因。
+
+**`ngram-map-k` / `k4v`**（`2669-2722`）—— 带 key 映射，有 `begin` / `draft` / `accept` 三个钩子，比 simple 完整。
+
+**`ngram-cache`**（`2917`）—— 缓存式，实现细节未展开。
+
+#### 2.2.4 参数敏感性：这是最可能被忽略的地方
+
+`ngram-mod` 的三个参数对结果影响巨大：
+
+| 参数 | 默认 | 含义 | 调优方向 |
+|---|---|---|---|
+| `n_match` | **24** | 匹配窗口大小 | 小于 16 会警告质量差。代码类内容可以试 **12-16**（更易命中） |
+| `n_max` | **64** | 最多投多少 | 你现在 draft 只投 5 个，这个默认值形同虚设 |
+| `n_min` | **48** | 少于此就放弃整轮 | **对通用对话太苛刻**，建议降到 8-16 |
+
+**关键洞察**：`n_min = 48` 是为「大段代码复制」设计的。你的场景如果是「改代码、引用」，可能命中；如果是「解释代码」，很少能连出 48 个。
+
+**建议先试 `--spec-ngram-mod-n-min 8` 之类（具体参数名需查 `common/arg.cpp`）。**
+
+#### 2.2.5 动作
+
+```bash
+# 1. 先确认 llama.cpp 上的真实基线（不是 Strata 的数字）
+#    当前 136.39 是 DSpark n=5
+
+# 2. 逐个测五种 ngram，每种都要看：
+#    - 代码场景（改代码、引用）
+#    - 散文场景
+#    - 中文场景
+--spec-type ngram-mod
+--spec-type ngram-map-k4v
+--spec-type ngram-cache
+--spec-type ngram-simple      # 预期最差（process 是 TODO）
+--spec-type ngram-map-k
+
+# 3. 对 ngram-mod 单独扫 n_match / n_max / n_min
+#    验收：哪个组合 > 136.39
+
+# 4. 混合投机：你笔记说 117.8 更差，但那可能也是 Strata 的数据，需在 llama.cpp 上重测
+```
+
+**验收标准**：Strata 上 `ngram-mod` 真实文本 80.7 vs 基线 81.2（无效），但那是 0.84 行成本。**你在 llama.cpp 上 0.2 行成本，打平线只要 20% 接受率** —— 如果 `ngram-mod` 在代码场景能到 30%+，就是净赚。
 
 **对照**：Intel 有 `INKLING2_VLLM_NGRAM=1` 配 `prompt_lookup_min/max: 12`，那是 12-gram。你的 `ngram-mod` 是 24-match / 64-max，粒度不同。
+
+### 2.2b Engram —— 不是推理优化，别混
+
+搜索时会出现 **DeepSeek Engram**（arXiv:2601.07372），容易和 n-gram 投机混淆。**两者完全不同**：
+
+| | n-gram 投机（`ngram-mod` 等） | Engram |
+|---|---|---|
+| 本质 | **推理时**从 prompt 里找重复片段做 draft | **训练时**给模型注入条件记忆 |
+| 需要训练 | ❌ 不需要 | ✅ **需要**（PEFT / 全参微调） |
+| 改模型权重 | ❌ 不改 | ✅ 改（加 adapter 或改结构） |
+| 对推理速度 | 直接提升（若接受率高） | 间接（模型更强，但 FLOPs 不变） |
+| 对你的价值 | **可以立刻试** | **不适用** |
+
+参考实现：
+- 官方：`deepseek-ai/Engram`
+- 非官方 PEFT：`QingGo/engram-peft`（55★，`pip install engram-peft`）
+
+Engram 的原理（引自 engram-peft）：
+
+> Engram decouples **static knowledge storage** from **dynamic reasoning** using a sparse retrieval mechanism, allowing models to scale their factual memory without increasing inference FLOPs.
+
+**关键**：「不增加推理 FLOPs」是说它不拖慢推理，**不是说它能加速推理**。它是让模型记住更多事实的架构改造。
+
+**结论：Engram 对你的「超高速 decode」目标无直接价值。** 除非你打算微调模型（那是另一个项目）。
 
 ### 2.3 `p_split` —— 从未测过的参数
 
