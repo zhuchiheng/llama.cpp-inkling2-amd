@@ -4054,7 +4054,10 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 > | 7 wo_ud 字节数 | 已测，非问题 | 126 ms 是 per-op tracer 的底噪，不是模型行为 |
 > | 8 4-D transpose | ❌ 已跑满带宽 | 151 MB/次、**1,094 GB/s**，没有余量 |
 >
-> 剩下 7 步（2 温度、3 `p_split`、6 重算 A 组、9 量化对比、10 block_size、11 shortlist head、12 理解 nib 141）未做。
+| 3 `p_split` 语义 | ✅ 已读代码 | **死参数**：只在 `n_parallel > 1` 的独立示例里生效，`llama-server` 不读 |
+| 10 block_size | ❌ 不可配置 | DSpark 路径 `dspark.cpp:86` 硬编码 `!= 8` 抛异常；DFlash2 代码不限制但文件是按 8 训的 |
+>
+> 剩下 5 步（2 温度、6 重算 A 组、9 量化对比、11 shortlist head、12 理解 nib 141）未做。
 > 另外 §0.0 的配置速览也已过期：默认是 DFlash2 / `-ub 1536`，不是 DSpark / `-ub 2048`。
 
 ### 第 -1 步：换 hot31k drafter（30 分钟）⭐ 最省事
@@ -4126,6 +4129,13 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 # 验收：搞清它控制什么，能否调
 ```
 
+> **2026-12-01 读代码：死参数，调不了也不用调。** 全仓库只有两处碰它：`common/arg.cpp:4282` 解析、
+> `examples/speculative/speculative.cpp:72` 读一次。而那一处的用法是
+> `if (n_seq_cur < n_seq_dft && cur_p->data[f].p > p_draft_split)`（`:546`），其中 `n_seq_dft = params.n_parallel`。
+> 我们跑 `-np 1`，所以 `n_seq_dft = 1`，条件恒假。**它的语义是「分裂一条草稿分支的概率阈值」，只在多路并行草稿树
+> （`n_parallel > 1`）时生效**，而且只在 `examples/speculative` 那个独立示例里，`llama-server` 根本不读它。
+> 单请求场景下它是纯粹的死参数。
+
 ### 第 4 步：probabilistic 的成本（半天）
 
 ```bash
@@ -4195,6 +4205,15 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 # 查 dspark 模型元数据的 block_size，看能否改
 # 验收：能否构造 block_size=4 的 drafter
 ```
+
+> **2026-12-01 读代码 + 查元数据：不能。** 两条路都堵：
+> 1. **DSpark 路径硬编码 8**：`dspark.cpp:86` 的 `if (hparams.dflash_block_size != 8 || ...)` 直接抛
+>    `invalid Inkling2 DSpark metadata`。要支持别的值得改这个断言，还要确认 `dspark_mask_embd`
+>    （`{n_embd, block_size-1}`）之后的所有地方都跟着变。
+> 2. **DFlash2 代码不限制，但文件是 8 训练的**：`dflash2.cpp:9` 只要求 `block_size > 0`，我们的 drafter
+>    （`dflash.block_size = 8`、`selector_rank = 256`、`selector_top_k = 16`）是按 8 训的。
+>    block_size 是训练时的属性，不是推理时的旋钮——要 4 就得重新训练一个 drafter。
+> 结论：这条不是配置问题，是训练成本问题。
 
 ### 第 11 步：shortlist head（2-3 天）
 
