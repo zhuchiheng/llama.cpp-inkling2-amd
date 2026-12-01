@@ -1017,6 +1017,32 @@ by exactly their own floors. What it would take to settle it is a GPU-level prof
 one: the HIP SDK for Windows ships compilers and libraries only, no rocprof or roctracer (`/c/Program Files/AMD/ROCm/6.4`
 has neither in `bin` nor in `lib`).
 
+## The hot31k drafter does not load on this branch (2026-12-01, eighth experiment)
+
+`cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF` is the one item of the research document's action list that had not been
+measured: a DSpark drafter with a 31,740-entry draft vocabulary (`d2t`), reported by others as +6.3 % on a mixed prompt
+set. It downloads from hf-mirror in 28 s (415 MiB) and then fails to load:
+
+```
+check_tensor_dims: tensor 'joint_proj.weight' has wrong shape; expected 2816, 768, got 5120, 768, 1, 1
+```
+
+**The two DSpark variants do not share the joint projection shape.** `load_tensors_dspark` (`dspark.cpp:123`) builds
+`{n_embd + 2*rank, 3*rank}` = 2,816 x 768 for `n_embd` 2,304 and `rank` 256, and that is what the loader demands;
+`load_tensors_layers_dsv4` (`dspark.cpp:223`) builds `{2*rank + 2*n_embd, 3*rank}` = 5,120 x 768, which is what the file
+contains. So this drafter was trained against the DeepSeek-V4 backbone layout, and this branch routes
+`VARIANT_DSPARK` to the other one (`dflash.cpp:121`).
+
+**Consequence**: the hot31k route is closed for this branch without either a re-export of the drafter against the Inkling
+layout or a code path that accepts the dsv4 shape. That is not a config change, so the P0 item of the research document
+is not available here. The file has been deleted; re-download with
+
+```
+curl -L -o hot31k.gguf https://hf-mirror.com/cubiculum/Inkling-2-Mini-DSpark-hot31k-GGUF/resolve/main/Inkling-2-Mini-DSpark-q8_0-hot31k.gguf
+```
+
+if a compatible export appears.
+
 ## What did not help
 
 Measured, not guessed. Each of these looked promising and did nothing or worse.
