@@ -4150,6 +4150,18 @@ prefill：2K 3566 tok/s，64K 2997，256K 2141。热前缀命中首 token 8–15
 > `bench_spec.py` 的 256-token 短输出上测的，那里没有触发这个问题。要启用 ngram 需要先查清它与
 > `reasoning_effort: none` / `--no-reasoning-preserve` 的交互——这是一条独立的问题，不是参数选择。
 > `start.bat` 里 `INK_SPEC=ngram` 的说明应当降级为「仅短输出场景实测有效」。
+>
+> **是不是温度 0.6 造成的？不是。** 三组对照，同一 prompt（三段话讲雨影）、`max_tokens` 600：
+>
+> | 配置 | finish_reason | content | reasoning |
+> |---|---|---:|---:|
+> | **DFlash2 + temp 1.0** | **stop** | **1,551 字符** | 788 字符 |
+> | ngram + temp 1.0 | length | 17 字符 | 0 |
+> | ngram + temp 0.6 | length | 0 字符 | 0 |
+>
+> DFlash2 在 temp 1.0 下完全正常（1,551 字符、正常结束），所以**问题在 ngram，不在温度**。
+> 温度只是把它从「17 字符」推到「0 字符」，是加重而不是成因。ngram 与思考模式的交互才是根因，
+> 与 §第 2 步的温度实验无关。
 > 另外 §0.0 的配置速览也已过期：默认是 DFlash2 / `-ub 1536`，不是 DSpark / `-ub 2048`。
 
 ### 第 -1 步：换 hot31k drafter（30 分钟）⭐ 最省事
