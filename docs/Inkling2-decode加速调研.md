@@ -4438,6 +4438,80 @@ GGML_CUDA_INK2_TRACE=1 llama-server ... -p 0 -n 64
 
 ---
 
+## 10.5 Arcan 实测（2026-12-01）：构建通过，跑不起来，且它要的模型与我们不同
+
+`Azcar15/Arcan` 是一个**零框架的原生 HIP 引擎**（C++ + 纯 Python 驱动，不用 llama.cpp / ggml / PyTorch / rocBLAS），
+自称在 **RX 7900 XT 20 GB / Windows / ROCm 6.2** 上做到 **无投机 158.9 tok/s**、256k 上下文 101 tok/s、
+prefill 4k **6,616 tok/s**。数字比我们高得多，所以实测了一遍。
+
+### 构建：成功，但要绕两个坑
+
+| 问题 | 现象 | 处理 |
+|---|---|---|
+| Visual Studio 路径 | `scripts/build-inkling.cmd` 只找 `Program Files` 下的 VS 2022，本机的在 `Program Files (x86)\Microsoft Visual Studio\18\BuildTools` | 显式 `set VCVARS=<path>\vcvars64.bat` |
+| **ROCm 6.4 汇编器拒绝 `glc dlc`** | `kernels/inkling_wmma.hip.hpp:326` 的 `global_load_b32 %0, %1, %2 glc dlc` 报 `invalid operand for instruction`，4 处 | 这是 6.2 → 6.4 的语法收紧。试过 `%0, %1 glc dlc`、`%0, %1, %2 glc`、`%0, %1, off glc` 全部不合法 |
+
+最终用 `__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)` 替代，**语义上是对的**（这两处读的是
+跨 block 同步屏障 `mega_bar` / `done_ctrl`，需要绕过 L1 的可见性保证，acquire 语义给的就是这个）。构建通过，
+三个 DLL 正常产出（`inkling_decode.dll` 15 MB、`inkling_experts.dll` 3.4 MB、`inkling_loop_controls.dll` 865 KB）。
+
+### 模型格式：它要 `inkling2_loop`，我们的 `inkling2` 不行
+
+`scripts/run_inkling.py:294` 硬性检查 `general.architecture == "inkling2_loop"`，并且假设：
+
+| 项 | Arcan 要求 | 我们的 `UD-Q4_K_XL-old.gguf` |
+|---|---:|---:|
+| `block_count` | **24** | **48** |
+| `sliding_window_pattern` | `[T,T,T,T,T,F] * 4`（24 项） | `[T,T,T,T,T,F] * 8`（48 项） |
+| `loop.start` / `loop.end` / `loop.count` | 6 / 18 / 3 | 6 / 18 / 3 ✅ |
+| 其余（n_embd 2304、128 专家、top-8、head 24/8、key/value 128 等） | — | 全部一致 ✅ |
+
+**结论：这是同一个模型的两个导出。** 我们是 48 层**展开**的（24 物理层 × 3 遍循环被物理展开），
+Arcan 要 24 层**折叠**的。所有循环参数完全一致，只有层数是 3 倍关系。
+
+### 下载的两个 loop 模型
+
+用 `aria2c -x16 -s16 -k4M`（hf-mirror 上约 58 MB/s，16.42 GiB 约 5 分钟）：
+
+| 文件 | 大小 | 结果 |
+|---|---:|---|
+| `Inkling-2-Mini-IQ4_NL.gguf`（austindixson） | 14.08 GiB | ❌ **dense 权重也是 IQ4_NL**（177 个张量），而 Arcan 的 `tensor_q8_or_bf16` 只接受 Q8_0(8) / BF16(30) |
+| `Inkling-2-Mini-Prime-NVFP4-Q8_0.gguf`（km6slf） | 16.42 GiB | ✅ **架构与张量类型全部通过** |
+
+### 卡住的地方：`repack_q8` 读空指针
+
+```
+OSError: exception: access violation reading 0x0000000000000000
+  at check(repack_q8(staging, ptr, r, c, device.stream), "repacking Q8 projection")
+```
+
+**已排除**：
+1. **显存不足** —— 加了预算打印：`resident 16.41 GiB, cache 0.14, scratch 0.13, staging 0.02, free 23.83 GiB`，余量充足
+2. **repack 特有** —— 用 `INKLING_NO_REPACK=1` 跳过 repack 后，崩溃点**后移到 `inkling_session_create_ex`**，同样空指针
+3. **我改的那两个 load 函数** —— 换成 acquire 语义后仍然崩
+
+所以是 `inkling_decode.dll` 内部某处读空指针，与移植改动无关。
+
+### 判断：不值得继续
+
+**三条理由**：
+
+1. **它要换模型。** 我们的 `UD-Q4_K_XL-old.gguf`（`inkling2`，48 层）用不了；要跑 Arcan 得用
+   `Inkling-2-Mini-Prime-NVFP4-Q8_0.gguf`（`inkling2_loop`，24 层）。而那个模型是 **Q8_0 dense**，比我们的
+   NVFP4-Mixed 大，质量与速度的权衡要重做一遍。
+2. **它没有投机解码。** README 明写「zero speculative decoding / MTP」，那 158.9 tok/s 是**纯基础性能**。
+   我们靠 DFlash2 拿到的 1.3–1.5× 它没有；要对比就得拿它的 158.9 对我们的**无投机** 89–96。
+3. **它的环境不同。** ROCm **6.2**（我们 6.4）、**7900 XT 20 GB**（我们 7900 XTX 24 GB）、原生驱动。
+   在 6.4 上已经证明需要改源码才能编译，运行时还有未解决的空指针。
+
+**如果将来要再试**，最短路径是：装 ROCm 6.2 → 用它原始（未打补丁）的源码构建 → 用 `inkling2_loop` 模型。
+不要试图在 6.4 上修它。
+
+### 保留的东西
+
+- `/d/software/arcan`（21 MB，已构建，含我的两处补丁）
+- `/d/software/llama_cpp/model/inkling2/loop/` 下两个 loop 模型（共 30.5 GiB，**不需要可以删**）
+
 ## 11. 参考
 
 ### 11.1 本仓库
