@@ -57,6 +57,10 @@ rem Acceptance falls monotonically with the width while throughput peaks at 3: a
 rem A code prompt prefers 5 (90.1 against 85.4); the other two prefer 3 by a wide margin.
 rem So the n_min default of 48 is a trap and 0 is worth having, but ngram drafts shorter (mean 2.57) and gives up the
 rem model: it wins on mixed prose and Chinese, DFlash2 stays better on long predictable text. INK_SPEC=ngram switches.
+rem
+rem WARNING: INK_SPEC=ngram was measured on 256-token outputs only. On realistic tasks (200-900 token answers) it
+rem produced EMPTY content on all five tried, with finish_reason=length and 2048 tokens generated: the drafting and the
+rem reasoning mode do not get along. Do not use it until that is understood; DFlash2 is the working path.
 setlocal
 
 set "CTX=%~1"
