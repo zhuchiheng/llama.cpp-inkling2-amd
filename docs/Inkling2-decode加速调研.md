@@ -2165,6 +2165,133 @@ total_vram=19.18 GiB (weights=14.44 GiB, kv+scratch=4.75 GiB)
 
 **说明**：社区里没人尝试过原生 Windows 移植。你要做的话是**第一个**。
 
+### 8.3c PR #18 详解：把上下文上限从 256K 提到 1M
+
+**这是最值得读的一个 PR** —— 它不是加个常量，而是一次教科书级的编译器约束规避。
+
+| 项 | 值 |
+|---|---|
+| 状态 | **open**（未合并） |
+| 作者 | `messerli-wallace` |
+| 规模 | +3,472 / −667，**24 个文件** |
+| 硬件验证 | Radeon AI PRO R9700（gfx1201，RDNA4），32 GB |
+
+#### 8.3c.1 表面问题：一个被当成能力上限的常量
+
+`include/sparse_global.h`：
+
+```c
+constexpr int SPARSE_PAGE_SIZE  = 64;
+constexpr int SPARSE_MAX_PAGES  = 262144 / SPARSE_PAGE_SIZE;   // 4096
+```
+
+`src/engine.cpp` 把它当成能力上限，拒绝任何超过它的 `-c`：
+
+```
+InklingEngine: --sparse-pages supports max_ctx <= 263680
+(requested 917504 = 14336 pages > 4096 scored + 24 recent)
+```
+
+**表面上是改一行常量**：
+
+```c
+constexpr int SPARSE_MAX_PAGES = 1048576 / SPARSE_PAGE_SIZE;   // 16384
+```
+
+#### 8.3c.2 真正的问题：VGPR 溢出
+
+PR 描述说得很清楚：「为什么这不是一行常量改动」。
+
+fused page-score + Top-K kernel 把候选 key 放在 `uint32_t key[SLOTS]` **VGPR 数组**里，其中 `SLOTS = pages / 256`。
+
+**16384 页 → 64 slots/线程**，实测：
+
+| | 4096 页 | 16384 页（只改常量） |
+|---|---:|---:|
+| `select_v2` / `v3` / `v4` VGPR | 91 / 56 / 50–56 | ~93 |
+| **SGPR spill** | **0** | **35–36** |
+
+**溢出直接让 wave occupancy 减半，`spill_audit.sh` 失败。**
+
+（注意：这里的「SGPR spill」不是 VGPR —— 是标量寄存器。原因是 `#pragma unroll` 展开 64 次后，编译器要管理更多标量常量。）
+
+#### 8.3c.3 解法：三档模式，按配置深度选
+
+| 配置页数 | 上下文 | 模式 | 性质 |
+|---|---|---|---|
+| ≤ 4096 | ≤ 262,144 | **register，16 slots** | **与 `main` 字节相同** |
+| ≤ 8192 | ≤ 524,288 | **register，32 slots** | 2× keys/线程，仍无溢出 |
+| ≤ 16384 | **1M** | **re-read** | 无 key 数组；每轮 radix pass 重算 key |
+
+**re-read 模式的巧妙之处**：
+
+- 它**不用** key 数组，每次 radix pass 重新从 `scores` 读
+- 成本由**轮数**决定，不是深度：16384 页时，每 decode step 六轮遍历约 **4.2 MB** scores（L2 常驻）
+- 作者证明了这个数组在 re-read 模式下**必然无用**：`<16,true>` 和 `<32,true>` 生成**完全相同的指令流**（v2/mrows/v3/v4 分别为 1408/528/1334/1317–1355 条指令）—— 所以一个实例化能覆盖任意深度
+
+**另一种说法**：`sparse_block_topk` 本来就是这个形状（每轮重读），PR 只是把它的扫描上界从「cap 推导的 slot 数」改成 `ceil(n_cand/256)`。
+
+#### 8.3c.4 顺带的改动（都在同一个 PR）
+
+| 项 | 内容 |
+|---|---|
+| **共享 scratch 扩到 4.25 MiB** | `page_scores` 8×8×16384×4 B，**一个实例服务所有层和所有 slot** |
+| **`max_pages` 公式去重** | 原来三处重复，折叠成 `sparse_pages_for_ctx()` |
+| **启动日志报一次模式** | `[sparse] select slots: re-read for 16384 page(s) (cap 16384 pages / 1048576 tokens)` |
+| **Host 侧测试** | 钉住模式边界和覆盖不变量 |
+
+#### 8.3c.5 验证有多严
+
+这部分的工程素养值得学：
+
+| 检查 | 结果 |
+|---|---|
+| 六个目标一次编译 | `gfx1100;1101;1102;1103;1200;1201` **pass** |
+| `spill_audit.sh`（gfx1201） | **0 spills**，含 re-read 模式 |
+| **16-slot 路径 vs main** | **字节相同**（指令编码+操作数逐 kernel）：`select_v2` 3198 条、`select_v3` 3117 条、8 个 `select_v4` 模式 3106–3141 条 |
+| **模式等价性** | 61,035-token prompt，greedy 512 token：**register-32 和 re-read 输出字节相同**（1656 B） |
+| **1M 上下文实测** | **949,713-token prompt，needle 在 ~page 14,097：找到**；prefill 4,145 tok/s；**decode 102.8 tok/s at depth**（短上下文 111.8）；28.70/31.72 GiB 用掉 |
+| 4 并发 | 4/4 各自回显自己的 marker，无跨 slot 污染；46–47 tok/s 各，186 总 |
+
+**最值得学的一条**：「16-slot 路径与 `main` 字节相同」—— 这意味着**改动零回归**。不是「测了没坏」，是「证明没变」。
+
+#### 8.3c.6 作者自己的诚实说明
+
+> On quality, I agree the model loses track well before 1M — a smaller window with compaction is the better default for agentic use. This PR is about making the ceiling *reachable and affordable* for the callers who want it, not about claiming the model is sharp at 1M.
+
+> Worth noting the mechanism does hold: a code planted at ~page 14,097 of a 949,713-token prompt was still retrieved.
+
+**即**：模型本身在 1M 之前就糊涂了，这个 PR 只是让**上限可达且可负担**，不声称模型在 1M 上还锐利。
+
+#### 8.3c.7 这个 PR 里还有 6 个独立 commit
+
+作者明说「只要容量改动的话，取最后四个 `sparse:` commit，其余丢掉」：
+
+| commit | 内容 | 效果 |
+|---|---|---|
+| `c63efa4` | fp8 MoE staging 重调 | gfx12 上 prompt 时间 −3.4%；**非字节相同**（cos-sim 门控） |
+| `6ae3ab6` | dflash2 per-layer attention + rope theta | 读 `config.json`；无 config 时**字节相同**；启用 `…DFlash2-Global-L13` drafter |
+| `7d7be3b` | mtp: per-slot drafter KV 环 | +40.20 MiB/slot，仅当 `--mtp` 且 `--slots > 1` |
+| `57d0b58` | mtp: prefill priming | 默认开（`NIB_DF2_PRIME=0` 关）；**slots ≥ 1 时 decode +4.7%** |
+| `66d346e`…`21ece32` | 批量多 slot 投机 | `NIB_MTP_BATCH=1` 门控，**默认关**；实测并发 4 时是**负收益**（4×4=112、4×2=130 vs 200 tok/s） |
+
+**注意最后一条** —— 作者实测自己的优化在并发 4 时更差（112/130 vs 200），还是如实写出来并默认关闭。**这种诚实度比 PR 本身更值得学。**
+
+**刻意没包含的**：2.5/3.5 bpw 专家格式（要新 GGUF 类型+重量化器）、fused draft-body/selector kernel + FP8 drafter 权重（实测打平：`draft_ms` 7.57→7.45）、16 行验证预算（只对 ≥4 行 × ≥4 slot 有用，而那条路更慢）。
+
+#### 8.3c.8 对 llama.cpp 的启示
+
+**这个 PR 的技术思路可以直接借**：
+
+| nib 的做法 | llama.cpp 对应 |
+|---|---|
+| VGPR key 数组 → re-read 模式 | llama.cpp 的 banded FA 也有寄存器压力（`NOTES-local.md` §1.9 记录寄存器 150-165 vs 参考 112-140） |
+| 三档模式按深度选 | 类似的「按上下文长度选 kernel 实例」 |
+| 字节相同验证 | `NOTES-local.md` 的 identity probe / drift measure 是同类做法 |
+| 共享 scratch 一个实例 | ggml 的 compute buffer 也是共享的 |
+
+**最直接的可借鉴点**：`NOTES-local.md` §1.9 测出你的专家 kernel 寄存器 150-165，而参考实现 112-140。**这个 PR 展示了「寄存器超了就换算法形状」的完整范式** —— 不是硬压寄存器，而是换一个不需要那么多寄存器的实现。
+
 ### 8.4 Drafter 生态全景（2026-12-01 搜索）
 
 HuggingFace 上已有**几十个** Inkling 2 Mini drafter 变体。按格式和可用性分类。
