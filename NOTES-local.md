@@ -1000,9 +1000,22 @@ gap is either GPU idle that an event pair still reports (because both events are
 for a queue slot) or an artefact of `cudaEventRecord` on this runtime, which the numbers hint at: the event mode makes
 the whole graph read 434 ms against 363 ms for the stamp mode, 71 ms of overhead over 2,266 events.
 
-**Practical consequence**: treat the per-op table as a ranking of launches, not of work, and do not spend more time on
-an entry whose standalone measurement disagrees. For this model the entries that survived are the attention ops and
-CONT; `FUSED SIGMOID x8` did not, and the honest status of the 126 ms is *unexplained, probably measurement overhead*.
+**The event pair is not free on this runtime, and that is the last piece.** `scripts/inkling2-amd/evt_floor.cpp` records
+events with nothing between them: an empty pair reads **9.2 us mean and 471 us worst**, and 1,000 events recorded back
+to back average **61.4 us between consecutive events**. A graph with 2,266 launches therefore carries about 138 ms of
+event overhead, which is the size of the anomaly that started this investigation, and it explains why the event-timed
+graph reads 434 ms against 363 ms for the stamp mode.
+
+So both instruments have a floor that is comparable to the thing being measured: the stamp kernel costs 0.9 us but is
+stream-ordered and so absorbs GPU idle, the event pair isolates GPU time but costs 61 us and jitters by hundreds of
+microseconds. Neither can resolve a 2.6 ms entry on a 100 us launch.
+
+**Practical consequence**: treat the per-op table as a ranking of launches, not of work, and stop on any entry whose
+standalone measurement disagrees. For this model the entries that survived are the attention ops and CONT. The router's
+126 ms does not survive: its kernel is 100 us, its host side is 4.2 us, and the two instruments disagree with each other
+by exactly their own floors. What it would take to settle it is a GPU-level profiler, and this machine does not have
+one: the HIP SDK for Windows ships compilers and libraries only, no rocprof or roctracer (`/c/Program Files/AMD/ROCm/6.4`
+has neither in `bin` nor in `lib`).
 
 ## What did not help
 
