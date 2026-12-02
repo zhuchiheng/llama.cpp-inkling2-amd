@@ -28,6 +28,8 @@
 - [8. 外部方案全景](#8-外部方案全景)（含 **§8.4 Drafter 生态全景**）
 - [9. 三份社区方案深度对比](#9-三份社区方案深度对比)
 - [10. 行动清单](#10-行动清单)
+  - §10.5 Arcan 实测（构建通过，跑不起来）
+  - §10.6 liedwardtw/Strata 实测（本机构建通过，速度与正确性二选一）
 - [11. 参考](#11-参考)
 
 ---
@@ -4799,7 +4801,198 @@ OSError: exception: access violation reading 0x0000000000000000
 ### 保留的东西
 
 - `/d/software/arcan`（21 MB，已构建，含我的两处补丁）
-- `/d/software/llama_cpp/model/inkling2/loop/` 下两个 loop 模型（共 30.5 GiB，**不需要可以删**）
+- `/d/software/llama_cpp/model/inkling2/loop/` 下两个 loop 模型（共 30.5 GiB）—— **已于 2026-12-02 删除**，
+  见 §10.6 末尾的清理记录
+
+---
+
+## 10.6 liedwardtw/Strata 实测（2026-12-02）：本机构建通过，110 tok/s 与正确输出不能同时拿到
+
+`liedwardtw/Strata`（HEAD `9246dd6`，2026-11-29）是 §10.5 Arcan 之外**第二个专门针对 RX 7900 XTX +
+Windows 原生 HIP 做的 Inkling-2 引擎**。它基于 `Niko1221/Strata` 的 `ik2` 后端（PR #6506，原本是 NVIDIA
+3090 上 120-124 tok/s 的引擎），移植到 gfx1100 并做了一整套 RDNA3 优化。公开数字很猛：
+
+| 场景 | 它宣称 |
+|---|---:|
+| AR decode @ 4k | 102 |
+| AR decode @ 256k | **141.8** |
+| AR decode @ 640k | 68.88 |
+| Prefill @ 16k | **3021** |
+| DSpark（结构化 prompt） | 243-265 |
+| llama.cpp V3 基线（同卡） | 44.5 decode / 539 prefill |
+
+因为它和我们是**同一块卡、同一个模型、同一个 Windows HIP**，值得完整实测。
+
+### 10.6.1 构建：三个阻断，都能解
+
+仓库自带的 `scripts/build-windows-hip.ps1` 在本机直接失败。三个问题按出现顺序：
+
+| # | 问题 | 现象 | 处理 |
+|---|---|---|---|
+| 1 | `hipBLAS` 6.4 的 API 分裂 | `hipblasGemmEx` 的 9 个调用点报 `no known conversion from 'hipDataType' to 'hipblasDatatype_t'` | 引擎的 `engine/include/strata/hip_compat/cublas_v2.h` 漏了 `#define HIPBLAS_V2`。hipBLAS 2.x 在一个头文件里放两套 API，只有定义了 V2 宏才暴露 `hipDataType` 版。补上即可（同仓库 `engine/include/strata/platform/hip_compat/cublas_v2.h` 早就这么做了） |
+| 2 | `HIP_DEVICE_LIB_PATH` 路径不对 | 构建脚本写 `<sdk>\lib\llvm\amdgcn\bitcode`，ROCm 6.4 的实际位置是 `<sdk>\amdgcn\bitcode` | 自己的 cmake 调用里改路径 |
+| 3 | `mt.exe` 不在 PATH | 链接期 `lld-link: error: unable to find mt.exe in PATH` | 在 `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64`，vcvars 不会加它，手动加进 PATH |
+
+另外脚本本身有两个坑：`-RocmSdk 'C:\Program Files\AMD\ROCm\6.4'` 带空格会被 PowerShell 当成多个位置参数
+（必须写进 `.ps1` 包装脚本，不能用 `-File` 直接传）；脚本只 `Select-Object -Last 5` 显示 cmake 输出，真错误会被吞掉。
+
+**解决后构建成功**：`strata-ik2.exe` 7.2 MB（Release 正常大小，Debug 会是 30 MB），`--version` 打印
+`strata-inkling 0.1.64`。
+
+### 10.6.2 模型：它要 `inkling2`（48 层展开），不是 `inkling2_loop`
+
+这一点和 Arcan **正好相反**，也是这次能真正跑起来的原因：
+
+| 项 | Arcan 要 | Strata fork 要 | 我们的 `UD-Q4_K_XL-old.gguf` |
+|---|---|---|---|
+| `general.architecture` | `inkling2_loop` | **`inkling2`** | OK `inkling2` |
+| `block_count` | 24 | **48** | OK 48 |
+| `loop.count` / `start` / `end` | 3 / 6 / 18 | 3 / 6 / 18 | OK 一致 |
+
+引擎的 `model_family_from_arch()`（`engine/include/strata/artifact/model_family.hpp:27`）只认
+`"inkling2"`，元数据前缀硬编码为 `"inkling2."`（`ik2_engine.cu:5896`）。
+
+**顺带确认了同一模型的两个导出**：`UD-Q4_K_XL-mainline.gguf` 是 `inkling2_loop`（24 层折叠，前缀
+`inkling2_loop.`），`UD-Q4_K_XL-old.gguf` 是 `inkling2`（48 层展开，前缀 `inkling2.`）。抽了 5 个张量
+（`blk.0.ffn_gate_up_exps.weight`、`blk.0.attn_q.weight`、`output.weight`、`token_embd.weight`、
+`blk.23.ffn_down_exps.weight`）做 SHA256，**字节完全一致**，只有元数据和层数描述不同。
+
+### 10.6.3 INT4 sidecar：转换工具可用，但要修两处
+
+它不用 GGUF 原始量化格式，而是**离线转成 rotated-int4 sidecar**（Hadamard H256 旋转 + per-128 scale，
+布局是 WMMA iu4 能直接吃的 `Wp`/`Wh`/`WS` 三段）。`tools/int4/` 下有 4 个转换脚本。
+
+| 脚本 | 用途 | 本机问题 |
+|---|---|---|
+| `nvfp4_to_int4.py` | L0-19 的 NVFP4 专家 -> int4 | OK 直接可用。128 专家 x 20 层 x 2 role，约 17 分钟 |
+| `q8_to_int4_l20.py` | L20-23 的 Q8_0 专家 -> int4 | 路径写死在文件顶部（`SRC`/`OUT`），要 import 后覆盖模块变量 |
+| `q8_dense_to_int4.py` | dense 投影 + 输出头 -> int4 | 读 `inkling2.` 前缀，所以**必须喂 `old.gguf`**（喂 mainline 会 `int() argument must be ... not 'NoneType'`） |
+| `validate_int4_dense.py` | 校验 | OK 可用 |
+
+**产物格式坑**：`nvfp4_to_int4.py` 写 `.npy`，`q8_dense_to_int4.py` 写裸 `.bin`，而引擎只读裸 `.bin`
+（`ik2_engine.cu` 的 `rd()` 用 `pread`）。专家那批需要额外 `np.load().tofile()` 转一次。
+
+最终产物：
+
+| 目录 | 大小 | 内容 |
+|---|---:|---|
+| `int4-bin/` | 13 GB | 144 个文件（24 层 x 2 role x Wp/Wh/WS） |
+| `int4-dense-bin/` | 547 MB | 168 个 dense + 3 个 head |
+| `ik2pack/tokenizer/` | 9.5 MB | 用 `terminal/tools/strata_tokenizer.py` 从 GGUF 生成，往返校验 16/16 通过 |
+
+### 10.6.4 实测：110 tok/s 与正确输出，只能二选一
+
+native serve 能起（`/health` 报 `loaded: true`、`max_context` 正确），OpenAI API 可调。但**输出和速度
+不能同时正常**：
+
+| 配置 | decode（4k ctx, 31 token） | 输出 |
+|---|---:|---|
+| `IK2_INT4_DENSE=1` | **110.8 tok/s** | NO 空内容 / 重复 token（`finish_reason: length`） |
+| `IK2_INT4_DENSE=0` | 16.1 tok/s | OK 正确（Paris / 4 / 绝对零度都对） |
+
+**这不是我的改动造成的**：`git stash` 掉全部改动、编译作者原版代码，`dense=1` 同样乱码。
+
+### 10.6.5 定位过程：`wo`（attn_output）是坏的，且只在 nw=12
+
+用 `IK2_IDR_ONLY` 环境变量逐个角色 bisect（我给 `attach` 加的一行）：
+
+| 只挂这个角色 | 结果 |
+|---|---|
+| `wqrg` | OK 正常 |
+| `wk` | OK 正常 |
+| `wo` | NO 乱码 |
+
+`wo` 的形状是 `[C=2304][HD=3072]`，即 K=3072 -> 内核的 `nw = K/256 = 12`；其他角色 K=2304 -> `nw=9`。
+**只有 nw=12 那条实例化路径是坏的**（`int4_dense_rot` 的 `IDR_LAUNCH(12, 0)`，`ik2_kernels.cu:9876`）。
+
+已排除的原因：
+
+1. **sidecar 尺寸**：`Wp` 3,538,944 / `Wh` 110,592 / `WS` 9,216 字节，与引擎公式逐一吻合
+2. **转换数值**：`validate_int4_dense.py` 报 L00_wo 重建误差 2.704%、端到端 12.449%、`WS max diff = 0`
+3. **CUDA 错误**：`cudaDeviceSynchronize()` 返回 `no error`
+4. **共享内存越界**：nw=12 时 `lq[12*256]=3072` 字节 + `ld[96]` 个 `float2` = 768 字节，`quant_rot8` 最大写
+   `lq[3071]`、`ld[95]`，正好不越界
+5. **ALT 分支**：`wo` 走 `mv1c`，`alt=false`，进的是 `IDR_LAUNCH(12, 0)`
+
+**未查完**：内核数值本身（需要 dump GPU 输出与 Q8 参考逐元素比对）。
+
+### 10.6.6 另一个坑：`IK2_INT4_DENSE=0` 会连带关掉专家 int4
+
+这是引擎的耦合缺陷。`ik2_engine.cu:7217` 的常驻判定是 `if (g_int4_experts && g_int4_dense)`，所以关掉
+dense sidecar 会同时让**专家 int4 的常驻路径失效**，CLI 里 `resident:` 那行直接消失，decode 从 110 掉到 16。
+
+也就是说这两个开关在作者代码里不独立。想「只用专家 int4 + 用 Q8 dense」是做不到的，除非改引擎。
+
+### 10.6.7 顺带修掉的真 bug：`mv1c` 丢了 ALT
+
+`mv1c()`（`ik2_engine.cu:1000`）不接收 `MvAlt` 参数，直接传给 `int4_dense_rot` / `mv_q8p_conv` 的是空
+`MvAlt{}`（`n=0` -> `alt=false`）。而滑动层的 `wqkvrg` 是 **q|k|v|r|gate 五段融合**，k 和 v 的行必须吃
+各自的输入（`W.xk` / `W.xv`），不能全用 `W.xq`。同函数上方 `else if (m.i4Wp)` 分支（`ik2_engine.cu:3576`）
+是正确的、带 ALT 的版本，说明作者知道这件事，只是 `mv1c` 这条路漏了。
+
+已修：给 `mv1c` 加 `a0`/`a1` 默认参数并透传；`mv_q8p_rms_alt` 那处同样漏了，一并补上（虽然当前
+`rms_alt` 恒为 false，是死代码，但保持一致性）。
+
+### 10.6.8 值得借鉴的四点（与我们的 llama.cpp 路线正交）
+
+它的数字拿不到，但**技术选择**比数字更有价值：
+
+1. **INT4 KV + per-(token, KV-head) fp16 scale**，1056 B/token/visit。RDNA3 没有 FP8 WMMA，int4 是唯一
+   既省带宽又能硬件反量化的选择。它自己的对比表：fp8 42.2 / int8 46.5 / **int4 47.6** tok/s @ 256k。
+   我们目前是 q8_0 K + q4_0 V，V 已经是 4 bit，K 还有一半空间。
+2. **GQA 共用 K/V 读取**：一个 K/V head 走查一次，供 R=3 个 Q head 使用（`attn_split_int_gqa_kernel`，
+   grid `(Hkv, P)`）。256k decode 31.84 -> 41.14 tok/s（**+28%**）。我们 fork 里的 3-head WMMA 是另一条路。
+3. **rotated INT4 权重**：Hadamard H256 旋转把权重的离群值摊平，per-128 scale 后 int4 的精度接近 int8。
+   这是它能把 16.42 GiB 模型塞进 24 GB 还留 5.36 GiB 给 640k KV 的原因。
+4. **它的 LIMITS 文档很诚实**：明确写「HBM 只用了 13-38%（1.8-43 GB/s），瓶颈不是带宽」，而是
+   serial online-softmax 的 SFU `expf`、int4 dequant ALU、48 次 visit 的 RAW 串行依赖。这和我们在
+   §4 里对 nib / moe_gemv 的结论**方向一致**。
+
+### 10.6.9 判断：不值得继续追这条线
+
+四条理由：
+
+1. **速度和正确性二选一**，且作者原版代码就是这样，不是移植问题。要修得先定位 nw=12 的数值 bug，
+   工作量未知。
+2. **它的 DSpark 被作者自己否掉了**。`docs/XTX-7900XTX-HANDOVER.md` §8.1：640k 上下文下 DSpark
+   12.65 tok/s vs 纯 AR 38.54，prose 只接受 2-3/8，作者把两个 launcher 里的开关都删了。所以它宣称的
+   243-265 tok/s 只在**结构化 prompt**（table/code，接受 7.5-7.7/8）成立，长上下文完全不能用。
+3. **它的 141.8 tok/s 是 256k 上下文、短 prompt、无思考**（`reasoning_effort: "none"`）。同一份 README
+   的表格里 640k 只有 68.88，128k 只有 46.6，512k 只有 18.8 - 这些数字**互相矛盾**（128k 比 256k 慢
+   一半），作者自己加了 "Honest note" 解释是 context-size effect，但曲线非单调，可信度存疑。
+4. **它是 Rust/Vulkan 之外的另一套引擎**，学到的优化要移植回 llama.cpp 才有用，而 llama.cpp 的 HIP
+   后端结构完全不同（ggml 的 op 图 vs 手写 kernel 调度）。
+
+### 10.6.10 保留的东西
+
+| 路径 | 大小 | 说明 |
+|---|---:|---|
+| `/d/software/strata-lied` | 约 2.5 GB + 13.5 GB sidecar | 已构建，含我的 3 处修复（未提交） |
+| `/d/software/strata-lied/int4-bin/` | 13 GB | 专家 sidecar，可删 |
+| `/d/software/strata-lied/int4-dense-bin/` | 547 MB | dense sidecar，可删 |
+| `/d/software/strata-lied/ik2pack/` | 9.5 MB | tokenizer pack，可删 |
+
+我的改动（`git diff`，未提交）：
+
+- `engine/include/strata/hip_compat/cublas_v2.h`：补 `HIPBLAS_V2`（**构建必需**）
+- `engine/src/ik2/ik2_engine.cu`：`mv1c` 的 ALT 透传、`mv_q8p_rms_alt` 的 ALT 透传（真 bug 修复）、
+  `IK2_IDR_ONLY` 调试开关（bisect 用）
+
+### 10.6.11 与 Arcan 的对比小结
+
+| | Arcan | Strata fork |
+|---|---|---|
+| 目标卡 | 7900 XT 20 GB / ROCm **6.2** | 7900 XTX 24 GB / ROCm **6.4** |
+| 架构要求 | `inkling2_loop`（24 层折叠） | `inkling2`（48 层展开）OK 我们有 |
+| 本机构建 | 通过（需改 4 处 `glc dlc` 汇编） | 通过（需修 3 处） |
+| 本机能跑 | NO `repack_q8` 空指针 | OK 能跑 |
+| 本机速度 | - | 110.8（但输出坏）/ 16.1（输出对） |
+| 宣称最好 | 158.9 无投机 | 141.8 @ 256k |
+| 投机解码 | 无 | 有（但作者否掉） |
+
+**结论**：两个都是「宣称远超我们、实测拿不到」的案例，原因不同 - Arcan 是模型格式 + 运行时崩溃，
+Strata fork 是数值 bug + 开关耦合。**两条线都不值得继续投入**，我们的 DFlash2 路线（136-168 tok/s，
+真实任务验证过质量）仍然是本机最优解。
 
 ## 11. 参考
 
