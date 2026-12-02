@@ -336,6 +336,30 @@ writes 88.1 (range 6.2 %, accept 53.8-58.0 %). The 145k writing figure is 8.5 % 
 That 3x spread on one configuration is worth remembering on its own: at the 262144 tier a few hundred MB held by the
 desktop moves writing between 63 and 134 tok/s.
 
+## q4_0 K: never tried before, and it loses 25 % of prefill (2026-12-02)
+
+Every KV record above holds K at q8_0. q4_0 was only ever used for V, and `-ctk q4_0` had no entry anywhere in this
+file. Measured it, because halving K as well is the obvious last bandwidth lever and it costs nothing to try.
+
+llama-bench, one binary, `-fa 1 -ub 1536 -p 4096 -n 128`, no drafter, two runs each, interleaved and repeated in the
+opposite order (the eGPU drifts 6-25 % between processes, so only paired runs resolve anything):
+
+| KV | pp4096 | tg128 |
+|---|---:|---:|
+| q8_0 K + q4_0 V | **3,831 / 3,794** | **89.16 / 85.81** |
+| q4_0 K + q4_0 V | 2,882 / 2,877 | 88.70 / 86.38 |
+
+Prefill falls **25 %** (3,831 to 2,882, repeatable to 0.2 % within a run) and decode does not move: 89.16 against
+88.70 in one pairing, 85.81 against 86.38 in the other, both inside the process-to-process spread.
+
+So halving K buys nothing where it was supposed to help and costs a quarter of the prompt read. The reason is the
+same asymmetry the V result showed in the other direction: prefill is K-bound (every prompt token's K is written and
+then read back by the attention), while decode at 128 tokens reads one K row per head per layer and that is a small
+share of the token's bytes. The smaller K therefore only pays on the side where it is not the bottleneck.
+
+`start.bat` keeps `-ctk q8_0` at every tier. The three-tier table above (`CTX<=65536` F16, `>65536` q8_0/q8_0,
+`>131072` q8_0/q4_0) stands as it is; there is no fourth tier worth adding.
+
 ## How far back dense attention still reads, and what it means for sparsity (2026-11-29)
 
 The sparse-attention plan (read only 224 pages of 64 positions) needed one number first: does the model already lose
