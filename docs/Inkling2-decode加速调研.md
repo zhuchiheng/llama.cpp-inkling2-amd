@@ -5257,7 +5257,90 @@ python tools/strata_tokenizer.py --gguf <model.gguf> --out ik2 \
 
 **CUDA 13.1 不是硬要求**：源码里仅一处 `CUDART_VERSION >= 13000`，是给新版 `cudaMemPrefetchAsync`/`cudaMemAdvise` 的 `cudaMemLocation` 参数做的兼容 shim（`src/ik2/ik2_engine_internal.cuh:25`），CUDA 12.9 直接走旧签名，实测编译通过、`sm_86` 正常运行。
 
-### 10.7.12 边界与未验证
+### 10.7.12 深度实测：300K 上下文、KV 增长率与撞墙点
+
+`--max-context` 只是**预留上限**，KV 按需分页，所以「能配置」不等于「能填满」。两者要分开看。
+
+**短提示（预留状态）**
+
+| 上下文 | decode 中位数 | runner+KV | DSpark |
+|---|---:|---:|---:|
+| 8K | 23.07 | 1152 MiB | — |
+| 64K | 22.80 | 1386 MiB | — |
+| 256K | 22.75 | 1386 MiB | — |
+| **300K（307200）** | **26.42（峰值 27.93）** | 1216 MiB | 76 MiB |
+
+300K 与 64K 的装载占用几乎相同——24 层里 20 层是 SWA(1024)，只有 4 层全局注意力吃满上下文，KV 近似与上下文长度解耦。
+
+**真实填充（同配置 `--draft-cost 20`）**
+
+| 提示长度 | TTFT | prefill | decode | 草稿接受 |
+|---|---:|---:|---:|---:|
+| 3,316 tokens | 13.30 s | 249.3 tok/s | 19.70 tok/s | — |
+| 13,183 tokens | 42.25 s | 312.0 tok/s | 20.45 tok/s | — |
+| 52,605 tokens | 202.4 s | 259.9 tok/s | **15.36 tok/s** | 66/48 = 72.7% |
+
+深度是**要付代价的**：13K 时 20.45，52.6K 掉到 15.36（−25%）。注意一个反直觉现象：深度增加时**投机接受率反而升高**（52.6K 时 72.7%，浅上下文只有 55.9%），但单 token 的 KV 读取成本上升更快，净效果仍是 decode 下降。
+
+**KV 增长率与撞墙点（本节最实用的两个数）**
+
+52,605 tokens 的提示使显存从 4,885 → 5,077 MiB，即约 **192 MiB / 52.6K tokens ≈ 3.7 KiB/token**。
+
+```
+剩余可用 925 MiB ÷ 3.7 KiB/token ≈ 250K tokens
+```
+
+所以：
+
+- **300K 能配置、能启动、短提示不掉速**，但真往 250K 以上填会在显存上撞墙；
+- 要硬跑到 300K，必须压 `--vram-experts-gb` 把专家赶回主机内存，代价是 decode 进一步下降；
+- **实际建议档位**：64K 稳定最优；128K 约需 470 MiB KV，还剩 925 MiB，放得下；300K 只适合「短提示 + 偶尔塞长文档」且长度控制在 200K 以内。
+
+**质量边界**：该模型文件是 `drofn` 的 `8GB-64K` 变体，作者按 **64K 上下文**做量化与质量验证（KLD 0.1303 / top-1 88.6%）。开到 300K 虽然架构支持（元数据 `context_length = 1048576`），已超出该量化的验证范围，质量无保证。
+
+### 10.7.13 一键启停脚本（固化本次配置）
+
+目录 `E:\software\tintero-src\`：
+
+| 文件 | 作用 |
+|---|---|
+| `start.bat` | 按固化参数启动服务并阻塞到 HTTP API 可用 |
+| `stop.bat` | 按端口停止服务并清理残留引擎进程 |
+| `conf-strata-300k.json` | 被 `start.bat` 引用的引擎配置 |
+| `logs\server.log` | 服务端日志 |
+
+**固化的参数**
+
+| 项 | 值 |
+|---|---|
+| 上下文 | 307200（300K） |
+| KV | fp8 |
+| chunk | 1024 |
+| 投机 | DSpark，`--draft-cost 20` |
+| 端口 | 8092 |
+| 引擎 | `strata-inkling` 0.1.71（Tintero 服务层驱动） |
+
+**`start.bat` 把两个隐式条件写死了**（两者都不设时是静默失败，不报错）：
+
+1. `PATH` 加入 `E:\software\cuda-nvcc-129\Library\bin`——否则引擎缺 `cudart64_12.dll` / `cublas64_12.dll`，报 `cannot open shared object file: ?`；
+2. `STRATA_INK_DRAFTER=dspark`——不设则投机静默关闭（`drafter=dspark drafting=off`、`DSpark took 0 MiB`），且不打任何告警。
+
+行为：端口被占用直接拒绝（避免叠加启动抢显存）→ 最小化窗口启动、输出重定向到 `logs\server.log` → 轮询 `GET /v1/models` 直到 200（上限 200 s），失败则自动输出日志最后 20 行 → 成功打印 READY 地址与一条现成 curl 示例。
+
+**`stop.bat`**：按端口找 PID 并 `taskkill /T /F`，**并额外清理残留的 `strata-inkling.exe`**（它会一直占着显存，不清会导致下次启动失败），最后复核端口确实释放。
+
+实测：
+
+```
+[start] READY  http://127.0.0.1:8092/v1          （脚本返回 rc=0，约 30 s）
+       常识题 PASS ×2 | decode 24.75 / 27.16 / 27.44（中位数 27.16）
+       上下文 307200 status=loaded | 显存 4,885 / 6,144 MiB
+[stop] stopped. VRAM released.                    （释放后回到 6,001 MiB）
+```
+
+注：在 Git Bash 里用 `cmd //c start.bat | tail` 会卡住，原因是 `start` 新建窗口继承了管道句柄；正常双击或在 cmd.exe 中运行不受影响。另 `stop.bat` 内部等待用 `ping -n 3 127.0.0.1` 而非 `timeout /t`，避免 PATH 里的 GNU `timeout` 抢占同名命令。
+
+### 10.7.14 边界与未验证
 
 - **DFlash2 在此卡上不可用**（<24 GiB 门槛 + context rings 装不下），本文所有投机数字都来自降级的 DSpark。这也是与 7900 XTX（24 GB，DFlash2 实测 +57%~+103%、短上下文可达 ~300 tok/s）不可比的根本原因。
 - **未验证**：`AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF` 的 IQ2_XXS 版（4.09 GiB，专家剪枝到 56/128）。理论上 4 GB 可让全部专家驻留 6 GB 显存、彻底消掉 PCIe 冷专家搬运，预期 40–60 tok/s；但它是剪枝改过的模型，质量与原始模型不同，不能算同一件事，故未作为正式结论。
