@@ -1992,4 +1992,65 @@ llama-server -m <old.gguf> -dev ROCm0 -ngl 99 -fa 1 -c 32768 -np 1 -b 8192 -ub 2
 2. `-b`/`-ub` 这个维度因为一直用默认值而漏扫。
 3. 显存余量是硬约束，15% 在长 prompt 下不够。
 
-
+
+# The kanten2 prefill fusions and the upstream depth_mix float4, both measured (2026-12-03)
+
+Two outside changes were checked against this branch. Neither is a gain, and the reasons are worth keeping
+because they explain why this fork keeps failing to find prefill work in the places other forks find it.
+
+## kanten2's five prefill commits: four are already here, the fifth is neutral
+
+`kanten2/llama.cpp-inkling-rdna3` v0.2.0 to v0.2.3 is five commits on `src/models/inkling2.cpp`,
+`ggml/src/ggml-cuda/ggml-cuda.cu`, `scale.cu` and `src/llama-model.cpp`. None of them apply with `git apply`
+(this tree and that one have no common ancestor: both were re-imported from source archives), so each was read
+and matched by hand against what this branch already does.
+
+| commit | what it does | this branch |
+| --- | --- | --- |
+| `9abf37c3` | share the SWA residual input and its `rms_norm(cur)` across the three controllers | already there, at `inkling2.cpp` `inputs[j] = is_swa && j > 0 ? inputs[0] : mix_row(...)` |
+| `95ed0cd1` | fuse the controller gates and the residual update into one launch | `ggml_cuda_ink2_match_gate`, a 12 node fusion (mask bit 4) |
+| `af7d47f8` | batch the two controller projections with one `cublasSgemmStridedBatched` | the same two products are already inside `match_gate` |
+| `1b4cbacf` | fuse the per head row clipping, multi block per row | `ggml_cuda_ink2_match_clip`, SQR to MUL in one launch (mask bit 1) |
+| `50ae6665` | pack `wk` and `wv` of a sliding layer into one tensor, so prefill does one product instead of two | not present; ported and measured here |
+
+The fifth was ported as `INKLING_PREFILL_KV=1` (pack in `llama-model.cpp`, a realigned `convolve` so it accepts a
+non contiguous view, and a `kv_projection` view in `build_layer`). It runs and it is exact, but it does not pay:
+
+| `-p` | without packing | with packing | first pair | second pair |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 3391.7 +- 88.6 | 3347.9 +- 95.8 | -1.3 % | |
+| 2048 | 3906.6 +- 20.5 | 3843.8 +- 9.5 | -1.6 % | |
+| 8192 | 3296.1 +- 7.0 | 3285.7 +- 10.2 | -0.3 % | |
+
+Reversed order, same binary, `-r 3`: 3337.2 / 3856.6 / 3305.8 against 3347.9 / 3843.8 / 3285.7, so the whole
+difference sits inside the run-to-run spread. The reason it cannot win here is in `inkling2.cpp` already: the K,
+V and q side products of a layer share one launch ("the Q8_0 products of K, V and the q-side share one launch",
+groups of products of several activations). Packing the weights removes a launch that is not there and adds a
+strided half of a wider product. The patch was reverted.
+
+## The upstream depth_mix float4 does not map onto this kernel
+
+Upstream #33507 (`994cc45e`, 2026-12-03) vectorizes `depth_mix_f32` in `ggml/src/ggml-cuda/inkling2.cu` with
+float4 loads and 192 threads, worth 5.9 % of tg128 on an RTX 5070 Ti. That kernel does not exist here: this
+branch's depth mix is `ink2_depth_mix_f32` in `inkling2-fused.cu`, a different design that keeps every state
+value in registers for the second pass (`CH = 9`, one thread owns 9 adjacent elements, bit identical to the
+element loop by construction). The patch has no line in common with it.
+
+The nearest equivalent was written and measured: `GGML_CUDA_INK2_MIX_REG=2` gives 12 elements to each of 192
+threads, which makes every thread's slice 16 byte aligned, so the state loads become three float4 instead of
+nine scalar loads. It is bit exact, verified with the built in comparator (2448 calls, 0 differing values under
+`GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_INK2_CMP=mix`), and it is still slower:
+
+| | repeat 1 | repeat 2 |
+| --- | ---: | ---: |
+| `GGML_CUDA_INK2_MIX_REG=1`, 9 elements over 256 threads | 87.65 | 90.37 |
+| `GGML_CUDA_INK2_MIX_REG=2`, 12 elements over 192 threads | 86.58 | 89.59 |
+
+About -1 %, consistently, on `tg128` at `-b 4096 -ub 512` with `-p 0`. Wider loads do not pay because the load
+was never the limit: a warp already reads a contiguous 1152 byte run per state per pass, and the 12 element form
+spends more registers (72 floats of state, plus the accumulator and the coefficients) on a kernel whose time is
+the shared reduction, not the traffic. Reverted.
+
+The lesson repeats what the fusion mask scan already said: on this branch the remaining decode time is compute
+(24.5 % expert matmuls, 23.5 % q8_0 products) and the remaining prefill time at depth is the banded attention
+(57.4 % of a 145k prompt). Neither of these two outside patches touches either.
