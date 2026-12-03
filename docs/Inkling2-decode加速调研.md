@@ -28,7 +28,7 @@
 - [8. 外部方案全景](#8-外部方案全景)（含 **§8.4 Drafter 生态全景**）
 - [9. 三份社区方案深度对比](#9-三份社区方案深度对比)
 - [10. 行动清单](#10-行动清单)
-- [10.6 实测：RTX A1000 6GB 新运行环境](#106-实测rtx-a1000-6gb-新运行环境2026-12-03)
+- [10.7 实测：RTX A1000 6GB 新运行环境](#107-实测rtx-a1000-6gb-新运行环境2026-12-03)
   - §10.5 Arcan 实测（构建通过，跑不起来）
   - §10.6 liedwardtw/Strata 实测（本机构建通过，速度与正确性二选一）
 - [11. 参考](#11-参考)
@@ -5013,11 +5013,11 @@ dense sidecar 会同时让**专家 int4 的常驻路径失效**，CLI 里 `resid
 Strata fork 是数值 bug + 开关耦合。**两条线都不值得继续投入**，我们的 DFlash2 路线（136-168 tok/s，
 真实任务验证过质量）仍然是本机最优解。
 
-## 10.6 实测：RTX A1000 6GB 新运行环境（2026-12-03）
+## 10.7 实测：RTX A1000 6GB 新运行环境（2026-12-03）
 
 这一节记录一台**全新的、此前文档里没有的硬件**上跑通并调优的完整结果：6 GB 笔记本显卡上把 Inkling-2-Mini 做到 **27.5 tok/s decode、64K 上下文**，并且常识题验证通过。与前面各节的 24 GB / 48 GB 环境不是一回事，数字不可直接互推。
 
-### 10.6.1 环境
+### 10.7.1 环境
 
 | 项 | 值 |
 |---|---|
@@ -5028,7 +5028,7 @@ Strata fork 是数值 bug + 开关耦合。**两条线都不值得继续投入**
 | CPU / RAM | i7-13700H，14 核 20 线程 / 63.7 GiB |
 | 系统 | Windows 原生（非 WSL），MSVC 19.44 + **CUDA 12.9**（`E:\software\cuda-nvcc-129`） |
 
-### 10.6.2 栈：Tintero 只是服务层，引擎仍是 Strata 0.1.71
+### 10.7.2 栈：Tintero 只是服务层，引擎仍是 Strata 0.1.71
 
 这一点最容易搞错，先钉死：
 
@@ -5041,9 +5041,9 @@ Strata fork 是数值 bug + 开关耦合。**两条线都不值得继续投入**
 - 真正决定跑哪个引擎二进制的是配置里的 **`exe`** 字段。
 - 本次实测用的是：**Tintero 的 Python 服务层 + Strata 的引擎 `strata-inkling` 0.1.71**。Tintero 层提供 OpenAI/SSE 接口、分词器导出、config 格式；引擎负责推理。两者协议同源，可以直接对接。
 
-这样做的原因是 10.6.3。
+这样做的原因是 10.7.3。
 
-### 10.6.3 为什么不用 Tintero 自带引擎（`build/tintero.exe`）
+### 10.7.3 为什么不用 Tintero 自带引擎（`build/tintero.exe`）
 
 Tintero 的 `src/ik2` 引擎权重内核只实现 7 种量化（`src/ik2/ik2_kernels.cuh:483`）：
 
@@ -5065,7 +5065,7 @@ kQ8_0=8, kQ5_K=13, kQ6_K=14, kIQ3_XXS=18, kIQ4_NL=20, kIQ4_XS=23, kNVFP4=40
 
 16.42 GiB 放在 6 GB 卡上是显存的 2.7 倍，只能走三层存储，所以本次不用 Tintero 引擎。
 
-### 10.6.4 顺带封掉的方向：ik_llama 的 IQ1_KT（2.08 bpw）
+### 10.7.4 顺带封掉的方向：ik_llama 的 IQ1_KT（2.08 bpw）
 
 `ji-farthing/Inkling-2-Mini-ik-llama-GGUF` 的 `IQ1_KT`（6.79 GB，KLD 0.1817）在标准 llama.cpp 系里**读不了**，不是慢，是类型不存在：
 
@@ -5076,7 +5076,7 @@ kQ8_0=8, kQ5_K=13, kQ6_K=14, kIQ3_XXS=18, kIQ4_NL=20, kIQ4_XS=23, kNVFP4=40
 
 结论：2 bpw 这个档位在标准 GGUF 里应改用等效的 `IQ1_S` / `IQ2_XXS` 组合，而不是 ik 私有类型。
 
-### 10.6.5 采用方案
+### 10.7.5 采用方案
 
 **模型**：`drofn/Inkling-2-Mini-8GB-GGUF` → `Inkling-2-Mini-8GB-64K.gguf`
 
@@ -5116,7 +5116,7 @@ kQ8_0=8, kQ5_K=13, kQ6_K=14, kIQ3_XXS=18, kIQ4_NL=20, kIQ4_XS=23, kNVFP4=40
 
 冷专家代价（引擎自测）：拷贝上卡 **59–68 ms/token**，CPU 原地算 84–157 ms/token。884/3072 专家在卡上，这是全部剩余瓶颈的来源。
 
-### 10.6.6 实测：KV 类型
+### 10.7.6 实测：KV 类型
 
 引擎 0.1.71 的 `--kv-dtype` 只有 `f16 / fp8 / q8_0`（无 fp4）。
 
@@ -5127,7 +5127,7 @@ kQ8_0=8, kQ5_K=13, kQ6_K=14, kIQ3_XXS=18, kIQ4_NL=20, kIQ4_XS=23, kNVFP4=40
 
 fp8 省下 294 MiB，速度 **+7%** 且方差显著收窄（23.08 / 23.07 / 23.06）。
 
-### 10.6.7 实测：上下文几乎免费
+### 10.7.7 实测：上下文几乎免费
 
 | 上下文 | decode 中位数 | runner+KV | 说明 |
 |---|---:|---:|---|
@@ -5146,7 +5146,7 @@ fp8 省下 294 MiB，速度 **+7%** 且方差显著收窄（23.08 / 23.07 / 23.0
 
 深度 13K 时 decode 仍有 20.4，prefill 约 300。
 
-### 10.6.8 实测：投机（本节最重要的标定）
+### 10.7.8 实测：投机（本节最重要的标定）
 
 **坑一：`STRATA_INK_DRAFTER` 不设，投机静默关闭。**
 `ep_dual_gpu.cu:889`：
@@ -5201,7 +5201,7 @@ has_dspark_ = opts.enable_dspark && ink2::dormant_dspark_allowed() && dspark_cfg
 
 `--draft-beam` 无效是合理的：窗口只有 1.13 个草稿，beam 树没有分支可展开。`--draft-plain` 会退化成接近普通解码。自适应治理器也没能超过手工标定。**窗口被压到 1.13 就是冷专家成本的直接产物。**
 
-### 10.6.9 最终成绩
+### 10.7.9 最终成绩
 
 ```
 --max-context 65536 --chunk 1024 --kv-dtype fp8 --draft on --draft-cost 20.0
@@ -5229,20 +5229,20 @@ env STRATA_INK_DRAFTER=dspark
 | 开 DSpark（默认 cost=4.2） | 20.80 | **反降** |
 | **DSpark + `--draft-cost 20`** | **26.4–27.5** | 比不开投机 +19~23% |
 
-### 10.6.10 踩坑清单（都真实发生过）
+### 10.7.10 踩坑清单（都真实发生过）
 
 1. **残留 llama-server 进程占满显存**：一张 6 GB 卡上 `memory.used = 5979 MiB / free = 23 MiB`，导致后续所有 `--n-cpu-moe` 预算算出负数、加载失败。根因是先前的测试进程没退。教训：每次实验前先 `nvidia-smi --query-compute-apps=pid,process_name,used_memory`，别信上一次的「free」。
-2. **`STRATA_INK_DRAFTER` 不设 → 投机静默关闭**（见 10.6.8 坑一）。
+2. **`STRATA_INK_DRAFTER` 不设 → 投机静默关闭**（见 10.7.8 坑一）。
 3. **`--draft on` 接受模式字符串**，不是宽度；`--draft 4` 会把 `"4"` 当成模式名（`!= "off"` 所以仍启用，但语义不对）。
 4. **aria2c 在此代理下不可用**：mingw 的 TLS 反复报 `SSL/TLS handshake failure: 80092013`（Schannel 吊销检查脱机），加 `--check-certificate=false` 后能跑但只有 ~0.5 MB/s 且会整体退出。**改用 Python + 8–12 线程分块下载**，同样链路到 1.5–3.0 MB/s，快 6 倍。
 5. **断点续传可直接复用 aria2 控制文件**：`.aria2` 头部的 bitfield（版本 1，MSB-first，`piece_len`/`total_len` 大端）能解析出已完成分片，本次据此只补了 2039/6317 个 1 MiB 分片（1.99 GiB），省下 4.18 GiB，最终 sha256 校验通过，反证解析正确。
 6. **`curl` 经此代理全返回 000**：Git Bash 的 curl 是 Schannel 后端；同一代理用 Python `urllib` 走 HTTPS 全部 200（GitHub API 0.3 s）。诊断网络时不要用 curl 下结论。
 7. **`nvidia-smi` 空闲时会把 PCIe 降到 Gen1**：必须在负载下采样，否则会误判链路故障（实测负载下是 Gen4 x8）。
 
-### 10.6.11 复现步骤
+### 10.7.11 复现步骤
 
 ```bash
-# 1. 模型（6.17 GiB，sha256 见 10.6.5）+ 投机头（606.3 MiB）
+# 1. 模型（6.17 GiB，sha256 见 10.7.5）+ 投机头（606.3 MiB）
 #    下载用 Python 多线程，不要用 aria2c
 # 2. Tintero 源码（提供 serve/ 服务层与分词器工具）
 git clone https://github.com/zhuchiheng/tintero
@@ -5252,12 +5252,12 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON 
 # 3. 分词器（需要 pip install gguf）
 python tools/strata_tokenizer.py --gguf <model.gguf> --out ik2 \
   --chat-template tools/ik2/chat_template.jinja
-# 4. 按 10.6.5 的 conf-strata-best.json 启动，端口 8092
+# 4. 按 10.7.5 的 conf-strata-best.json 启动，端口 8092
 ```
 
 **CUDA 13.1 不是硬要求**：源码里仅一处 `CUDART_VERSION >= 13000`，是给新版 `cudaMemPrefetchAsync`/`cudaMemAdvise` 的 `cudaMemLocation` 参数做的兼容 shim（`src/ik2/ik2_engine_internal.cuh:25`），CUDA 12.9 直接走旧签名，实测编译通过、`sm_86` 正常运行。
 
-### 10.6.12 边界与未验证
+### 10.7.12 边界与未验证
 
 - **DFlash2 在此卡上不可用**（<24 GiB 门槛 + context rings 装不下），本文所有投机数字都来自降级的 DSpark。这也是与 7900 XTX（24 GB，DFlash2 实测 +57%~+103%、短上下文可达 ~300 tok/s）不可比的根本原因。
 - **未验证**：`AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF` 的 IQ2_XXS 版（4.09 GiB，专家剪枝到 56/128）。理论上 4 GB 可让全部专家驻留 6 GB 显存、彻底消掉 PCIe 冷专家搬运，预期 40–60 tok/s；但它是剪枝改过的模型，质量与原始模型不同，不能算同一件事，故未作为正式结论。
