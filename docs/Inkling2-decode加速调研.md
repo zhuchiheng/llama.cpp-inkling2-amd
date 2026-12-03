@@ -5434,6 +5434,159 @@ MAPLE 的 prefill 只有 ~94 tok/s，是 Strata 那套（260–312）的三分�
 - 长连接会**僵死**：进程存活但网卡 RX 掉到 0.01 MB/s，此时新建连接仍然正常（GitHub 0.4 s、hf-mirror 0.9 s），杀掉重连即可恢复。
 - 因此大文件下载器必须**按分片持久化进度**（本次 1156 个 4 MiB 分片 + JSON 状态文件），否则一次僵死就得从头再来。4.51 GiB 最终 574 秒下完。
 
+### 10.7.16 多模态（视觉）实测：300K 上下文与读图无法兼得（**RTX A1000 6GB · CUDA 后端**）
+
+> **实验环境（本节所有数字仅此一套）**
+>
+> | 层 | 配置 |
+> |---|---|
+> | GPU | NVIDIA RTX A1000 6GB Laptop（GA107），6144 MiB，128-bit GDDR6 @5501 MHz = **176 GB/s**，**PCIe Gen4 x8**（max x16） |
+> | 后端 | **CUDA 12.9**（`E:\software\cuda-nvcc-129`），原生 Windows，**非 HIP / 非 WSL** |
+> | 工具链 | MSVC 19.44（`E:\software\VSBuildTools`）+ CMake/Ninja；CUDA 架构 `sm_86` |
+> | CPU / RAM | Intel i7-13700H，14 核 20 线程 / 63.7 GiB |
+> | 推理引擎 | Strata `strata-inkling` **0.1.71**（engine-only 检出，无 Python 层） |
+> | 服务层 | Tintero **v0.3.0**（`zhuchiheng/tintero` fork），Python 3.12.4 |
+> | 文本模型 | `drofn/…-8GB-64K.gguf`（6.17 GiB，≈2.0 bpw，未剪枝 128 专家） |
+> | 投机 | `mtp.safetensors`（DSpark，`--draft-cost 20`） |
+> | 视觉权重来源 | `thinkingmachines/Inkling-2-Mini`（HF 单分片 18.6 GiB） |
+
+#### 结论先行
+
+**在同一进程内同时拿到 300K 上下文与可用的读图能力，用当前这套引擎做不到。** 拆成三层看：
+
+| 环节 | 结果 | 证据 |
+|---|---|---|
+| 视觉包被引擎接受 | ✅ | `information images=1 vision_reader=cpu`，`READY 307200` |
+| 图片预处理尺寸 | ✅ | 640×640 → `IMG 0 16 16 256`（cell = patch20 × merge2 = 40，640/40=16） |
+| 图片数据进入引擎 | ✅ | 自写外壳用 `GEN … image=<path>` 送进去，协议通 |
+| **视觉 embedding 是否有效** | ❌ | **纯红图被读成「重复的乌尔都文字」** |
+| GPU 读图路径 | ❌ | 与 CPU 结果逐字相同，实为回退 |
+| 编码速度 | ❌ | 55 s / 256 token，132 s / 520 token（≈0.2 s/token） |
+
+#### 一、引擎的 `--vision` 不吃 llama.cpp 的 mmproj
+
+直接给 mmproj GGUF 会失败：
+
+```
+[inkling2-vision] disabled: Invalid .strata magic (expected STRATA\x00\x01)
+```
+
+源码注释承认这是已知情形（`engine/src/inkling2/ink_manifest.h:518`）：
+
+> `#6643 / #6597: "Invalid .strata magic" came from handing a GGUF to that reader`
+
+真正的判据在 `engine/src/inkling2/ink_vision.h:101 vision_probe()`：它接受**目录 / `.safetensors` / `model.safetensors.index.json`**，读同目录 `config.json` 的 `vision_config`，只取 `model.visual.*` 前缀张量，并硬性要求这些键存在：
+
+```
+model.visual.backbone.embeddings.patch_embedding.weight
+model.visual.backbone.embeddings.position_embedding
+model.visual.backbone.embeddings.class_embedding
+model.visual.backbone.embeddings.cls_position_embedding
+model.visual.backbone.ln_pre.weight
+model.visual.proj_in.weight
+model.visual.proj_out.weight
+```
+
+即 **HF 风格的视觉塔 safetensors**，不是 GGUF。
+
+#### 二、607 MiB 视觉包是用 HTTP Range 抠出来的（可复现）
+
+视觉塔 422 个张量全部埋在 `model-00001-of-00001.safetensors`（18.6 GiB）里。实测这些张量的偏移**完全连续**：
+
+```
+偏移 3,218,914,464 .. 3,855,426,720 = 607.03 MiB，全部 BF16
+```
+
+于是没有下整个 18.6 GiB，而是：
+
+1. 取该区间（12 线程 × 4 MiB 分块，42 秒，约 14 MB/s）
+2. 重写 safetensors 头（`dtype`/`shape`/`data_offsets` 全部减去区间起点，头按 8 字节对齐）
+3. 同目录放从 HF 取的 `config.json`（`vision_config`：`hidden_size=1024`、`num_hidden_layers=23`、`num_attention_heads=16`、`native_patch_size=20`、`adapter_merge_size=2`、`projection_hidden_dim=4096`、`text_hidden_size=2304`、`posemb_grid_size=32`、`temporal_patch_size=2`）
+
+产物：`E:\software\models\inkling2-vision\model.safetensors`（607.1 MiB，422 张量）+ `config.json`。
+引擎随后正常接受，并打印：
+
+```
+[inkling2-vision] picture reader: CPU - pictures are read on the CPU, as you asked (--vision cpu);
+                  the card keeps all its memory for the model
+INFO … images=1 image_pad=200054 … vision_reader=cpu
+READY 307200 stop hold holdb
+```
+
+**关键收益**：CPU 读图不占显存（引擎原话 "the card keeps all its memory for the model"），所以 300K 的 KV 预算一点没被动。
+
+#### 三、Tintero 服务层与 Strata 引擎的协议不兼容
+
+- Tintero 服务层在有外置编码器时，发的是 **`GENI <max_new> … <embeddings>`**（`serve/server.py:1679`），即自己编码好把向量塞进去——那是给 Tintero/Maya 引擎设计的。
+- Strata 引擎只认 **`GEN <max_new> [k=v …] <ids>`**，图片通过键值 `image=<url 编码路径>` 传入（`engine/src/inkling2/ink_serve.h:369`），由引擎**自己读文件、自己编码**（`cpu_vit.encode`）。
+
+所以正确的 Tintero 配置会得到：
+
+```
+{"error":{"type":"invalid_request_error","message":"unknown command"}}
+```
+
+查遍服务层，**没有任何"传图片路径"的分支**，只有 GENI。这条路在当前组合下无法打通。
+
+#### 四、自写外壳 `serve_ik2.py`
+
+为绕开协议不兼容，写了一个约 300 行的极简 OpenAI 兼容层，直接驱动 Strata 引擎协议：
+
+- 复用 Tintero 的真分词器 `tools/strata_tokenizer.py::Tokenizer.from_dir`（不要用 `serve/` 里测试用的假分词器 `InkTok`）与 `serve/frontend.py::ChatTemplate`
+- 消息里的图片部分（`image_url` data URI / http(s) / 本地路径）落成本地临时文件，按渲染顺序收集，编码进 `image=<pct>` 键
+- 模板把图片渲染成 `<|content_image|><|unused_200054|>`，分词后得到 1 个 `200054`（引擎的 `image_pad`），引擎自行展开成 `grid_h × grid_w` 个占位
+- 输出侧过滤特殊 token 再解码，避免把 `<|message_model|>` 之类控制符吐给客户端
+- 接口：`POST /v1/chat/completions`（stream / 非 stream）、`GET /v1/models`、`GET /health`
+
+启动：`python serve_ik2.py --config conf-ik2-vision-300k.json --port 8097`
+
+文本实测正常（两道常识题均 PASS：法国首都→巴黎、2+2→4），`/v1/models` 返回 `context_length=307200`、`input_modalities=["text","image"]`。
+
+#### 五、视觉输出无效的三重判定
+
+**判定一：纯色图。** 640×640 纯红与纯蓝，问"这张图是什么颜色"：
+
+```
+red : "The user has sent an image with repeated text 「ٹہہہہہہہ…」"
+blue: "The user has provided an image that appears to be a repeated pattern of the word「ہیلتھ」"
+```
+
+连单色都读不出来 → 不是内容复杂导致，是 embedding 无效。
+
+**判定二：GPU 与 CPU 结果逐字相同。** 把 `--vision-reader gpu`（显存 16K 上下文时余 1513 MiB，够 1.3 GiB 编码器）换上，输出与 CPU 完全一致、耗时也一致（51.8/55.6 s vs 55.9/55.1 s）→ GPU 路径实为回退到 CPU。
+
+**判定三：与 llama.cpp 的 mtmd 对比。** 同一份 mmproj、同样 CPU、8 线程，llama.cpp 的 mtmd 编码 1024×768 只要 **15.5 秒**，且视觉正确。引擎内置 ViT 慢 8.5 倍且结果错误 → 是引擎实现问题，不是模型或数据问题。
+
+#### 六、现实的取舍（全部在本机、CUDA 后端）
+
+| 需求 | 方案 | 代价 |
+|---|---|---|
+| **300K 上下文** | Strata 引擎 + drofn 2bpw + DSpark | **无可用视觉**，decode 27.5 tok/s |
+| **可用视觉** | llamAmpere（llama.cpp CUDA fork，原生 `tools/mtmd` + 认识 `inkling2_loop`）`--mmproj` | 上下文必须降到能容下模型 + 0.32 GiB mmproj；MAPLE-64exp 大约 8K |
+| 两者兼得 | 等 Strata 引擎修好视觉实现，或换 24 GB 卡 | — |
+
+补充实测量级：视觉编码成本约 **0.2 秒/视觉 token**（256 token ≈ 55 s，520 token ≈ 132 s），即使 embedding 修好，CPU 读图在这种卡上也只适合"偶尔读一张图"。
+
+#### 七、产物与踩坑
+
+产物：
+
+| 路径 | 说明 |
+|---|---|
+| `E:\software\tintero-src\serve_ik2.py` | OpenAI 兼容外壳（Strata 协议 + 图片路径） |
+| `E:\software\tintero-src\conf-ik2-vision-300k.json` | 300K + CPU 视觉 |
+| `E:\software\tintero-src\conf-ik2-vision-gpu.json` | 16K + GPU 视觉（实为 CPU 回退） |
+| `E:\software\models\inkling2-vision\` | 607.1 MiB 视觉包 + config.json |
+| `E:\software\tintero-src\build-vision-ampere\` | 视觉编码器（需用 llamAmpere 源码树编译） |
+
+踩坑：
+
+1. **视觉编码器必须用 llamAmpere 的源码树编译**。stock llama.cpp `b12590` 不认识 `inkling2_loop`，`tintero-vision --model <INK GGUF>` 直接报 `unknown model architecture`。`-DLLAMA_DIR=E:/software/llamAmpere` 才通过。
+2. **`git clone` 在此代理下会僵死**（卡在 88 KB 不动）；改用 `codeload.github.com` 的 tar.gz（37.4 MiB，6 秒）。
+3. **Windows Python 的 `/tmp` 不是 Git Bash 的 `/tmp`**：Python 写到 `C:\tmp`，Bash 找 `/tmp` 会落空，需显式用 `C:\tmp` / `/c/tmp`。
+4. **`serve_ik2.py` 把引擎 stderr 接到了 DEVNULL**（本节的疏漏）：所以"GPU 读图回退到 CPU"那句 `[inkling2-vision] the GPU reader could not read this picture …` 没被记录下来，只能靠输出与耗时完全相同来反推。后续若要继续排查，应把 stderr 落盘。
+5. 引擎在 5 类专家/`.scale` 布局的剪枝模型上会崩（见 §10.7.15），与本节的视觉问题相互独立。
+
 ## 11. 参考
 
 ### 11.1 本仓库
