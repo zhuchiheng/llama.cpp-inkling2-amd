@@ -5587,6 +5587,146 @@ blue: "The user has provided an image that appears to be a repeated pattern of t
 4. **`serve_ik2.py` 把引擎 stderr 接到了 DEVNULL**（本节的疏漏）：所以"GPU 读图回退到 CPU"那句 `[inkling2-vision] the GPU reader could not read this picture …` 没被记录下来，只能靠输出与耗时完全相同来反推。后续若要继续排查，应把 stderr 落盘。
 5. 引擎在 5 类专家/`.scale` 布局的剪枝模型上会崩（见 §10.7.15），与本节的视觉问题相互独立。
 
+### 10.7.17 引擎升级与 Tintero 引擎在 6 GB 上的实测上限（**RTX A1000 6GB · CUDA 后端**）
+
+> **环境**：RTX A1000 6GB Laptop（GA107，6144 MiB，176 GB/s，PCIe Gen4 x8）、**CUDA 12.9**、原生 Windows、MSVC 19.44、i7-13700H / 63.7 GiB。
+> 模型 `drofn/…-8GB-64K.gguf`（6.17 GiB，≈2.0 bpw，128 专家）+ `mtp.safetensors`（DSpark）。
+> **不含 HIP 数据**；与 §10.6 的 RX 7900 XTX 不可互推。
+
+#### 一、300K 下投机到底有没有在跑（先破一个假设）
+
+ik_llama.cpp PR #3070 描述 DSpark/DFlash 在大上下文下**静默失效**（`failed to initialize DFlash K/V scheduler`，因为 K/V 更新图按整段上下文预留，`-c 524288` 要约 25 GB 计算缓冲）。怀疑我们 6 GB + 300K 同样触发。
+
+**实测否定**：
+
+```
+drafter: dspark | drafting: dspark
+drafts 95 offered / 65 accepted = 68.4%   decode 24.8 tok/s
+DSpark took 76 MiB
+```
+
+300K 配置下投机照常工作，没有任何 DFlash 调度器报错。**该故障属于另一套实现（走 DFlash K/V 调度器），我们的引擎是纯 DSpark，不适用。** 300K 的 25 tok/s 已经是带投机的数字，起点没有可捡的 20%。
+
+#### 二、引擎升级：Strata 0.1.71 → 0.1.73（已采用）
+
+v0.2.25 发布（2026-12-03T21:58Z），引擎 0.1.73 提供 Windows CUDA 12 包：
+
+```
+strata-inkling-0.1.73-windows-x86_64-cuda-cuda12.tar.gz   611 MiB
+BUILD.json → version 0.1.73, cuda 12.9, archs "60;61;70;75;80;86;89;120"
+```
+
+安装：解压到 `E:\software\strata-0.1.73`（自带 `cublas64_12.dll` / `cudart64_12.dll` 等），配置 `exe`/`cwd` 指向它即可，旧版留在 `E:\software\Strata\build` 作回滚。
+
+实测（300K + DSpark + `--draft-cost 20`）：
+
+| | 0.1.71 | **0.1.73** |
+|---|---:|---:|
+| decode 中位数 | 25.24–27.49 | **27.73**（峰值 27.81） |
+| 常识题双门禁 | PASS | PASS |
+| 投机 | dspark | dspark（141/80 = 56.7%） |
+
+发布说明里对本机有意义的几点：Inkling 2 Mini 在所有卡上默认 128K 起步（我们显式传 307200，保持 300K）；对话溢出到磁盘而非重 prefill；PR #7648 部分恢复检查点（重存 4.06 GB → 427 MB）。
+
+**升级风险记录**：issue #7762 报 0.2.25 在 Strix Halo 128 GB 上启动即 OOM kill（0.2.19 正常）；issue #7327 报 `--vision-reader gpu` 会被 `strata serve` 静默丢弃（`--info` 无 `vision_reader` 字段 → `fit_vision_reader()` 删参数），视觉问题见 §10.7.16，本版仍未修。
+
+#### 三、把上游合进 fork（zhuchiheng/tintero）的实际价值
+
+合并结果：`9c5d7f92`，与上游 **ahead 12 / behind 0**，零冲突，17 文件 +935/−251，合并后 Windows 编译 `BUILD_EXIT=0`。
+
+上游这批只有两个 PR：
+
+| PR | 内容 | 对 gfx1100 / 24 GB 的影响 |
+|---|---|---|
+| **#67** 12 GB GPU-served 专家缓存（decayed-LFU 热集、旁路流拷贝、staging ring、2048 chunk） | `ik2_served_*` 三文件，**零 HIP 分支** | **零收益**：`ik2_main.cu:1668` 有硬守卫 `die("IK2_GPU_SERVED requires CUDA")`；且 24 GB 全驻留时这套缓存不参与 |
+| **#68** CUDA 启动时专家 host 映射失败恢复 | CUDA API（`cudaGetErrorString` / `cudaHostGetDevicePointer`） | **零收益**（CUDA 专属） |
+
+合并中只新增 2 行 HIP 相关代码，都是**主动排除 HIP**：`can_use_mmap()` 在 HIP 下 `return false`（行为等同旧版），测试桩整个 `#ifndef STRATA_USE_HIP`。CMake 新增目标被 `if(CMAKE_SYSTEM_NAME STREQUAL "Linux")` 包住。**判断：对 XTX 无功能伤害，也无收益。**
+
+顺带纠正一处流程坑：该 fork 的 `main` **被 rebase 过**，本地旧 HEAD 不是新 `origin/main` 的祖先，`git merge --ff-only origin/main` 会失败（`Not possible to fast-forward`）。同步上游必须先把本地重置到 `origin/main` 再合，否则会把 fork 自己的提交排除在外。
+
+#### 四、Tintero 引擎在 6 GB 上能跑什么模型（两道硬门）
+
+Tintero 引擎（`src/ik2`）只读 GGUF，不读 `.strata`（`src/ik2` 中 `.strata` 零命中；`.strata` 是 Strata 引擎的 `ModelSourceKind::Strata` 原生格式）。对 Inkling-2-Mini，模型要过**两道**门：
+
+**门一 类型白名单**（`ik2_kernels.cuh:483`）：`Q8_0 / Q5_K / Q6_K / IQ3_XXS / IQ4_NL / IQ4_XS / NVFP4`，`decode_value()` 无兜底（未知类型 `return 0.0f`）。
+
+**门二 块对齐**（`ik2_main.cu:1823`）：`c.F % block_values(type) == 0`，其中专家中间维 `F = 1152`。
+
+| 类型 | 块大小 | `1152 % 块` | 可用 |
+|---|---:|---:|:--:|
+| Q8_0 / IQ4_NL | 32 | 0 | ✅ |
+| NVFP4 | 64 | 0 | ✅ |
+| Q5_K / Q6_K / IQ3_XXS / IQ4_XS | 256 | **128** | ❌ |
+
+所以实际可加载最小是 **16.42 GiB**（`ggml-org` 的 `IQ4_NL` / `NVFP4`，或 `unsloth` 的 `UD-Q4_K_XL`）。11.71 GiB 的 `AtomicChat/AD-IQ3_XXS` 正是死在门二：
+
+```
+tintero: blk.0.ffn_gate_up_exps.weight: a row is not whole IQ3_XXS blocks
+```
+
+#### 五、实测：16.42 GiB IQ4_NL + served 专家缓存 = **7.04 tok/s**
+
+配置（#67 的目标形态）：
+
+```
+--model Inkling-2-Mini-IQ4_NL.gguf --max-context 4096 --chunk 256
+env IK2_KV=fp4-global  IK2_GPU_SERVED=1  IK2_HOST=pinned  IK2_BATCH_PREFILL=1
+```
+
+| 指标 | 值 |
+|---|---|
+| decode 中位数 | **7.04 tok/s**（6.98 / 7.04 / 7.04） |
+| 上下文 | 4096（再大装不下） |
+| 显存 | 4,255 / 6,144 MiB |
+| 常识题门禁 | 法国首都 PASS、2+2=4 PASS |
+
+**根因（引擎自己的诊断）**：
+
+```
+experts in pinned memory: 14.7 GiB
+dense weights in VRAM: GPU 0: 3.4 GiB of 6.0 free      ← IQ4_NL 的 Q8_0 稠密权重
+VRAM: 3.46 GiB free before work buffers, 2.93 GiB after
+      1.00 GiB headroom, 1.93 GiB for experts           ← 只剩这些给专家缓存
+expert cache, GPU 0: 0 slots ... (0.0 GiB)
+```
+
+6 GB 上稠密权重先吃掉 3.4 GiB，再扣工作缓冲与 1 GiB 预留，专家缓存只能拿到 **1.93 GiB ≈ 400 槽（3072 个专家的 13%）**，其余 87% 全靠 PCIe 从 pinned RAM 搬（每专家 4.9 MiB）。
+
+几个可复现的边界：
+- `--max-context 16384 --chunk 2048` → `--cache-gb cannot hold the per-visit expert reserves`（预留需 `8 × 48 × 4.9 MiB ≈ 1.84 GiB`，可用仅 1.13 GiB）
+- 压到 `--max-context 4096 --chunk 256` 才把可用预算提到 **1.93 GiB**，刚好过线并 `READY 4096`
+- 显式 `--cache-gb 4.5` 无效，被实际显存夹住，仍 7.04 tok/s
+
+#### 六、结论对照（全部 A1000 / CUDA）
+
+| 方案 | decode | 上下文 | 模型 | 显存 |
+|---|---:|---|---:|---:|
+| **Strata 0.1.73 + 2bpw + DSpark** | **26.62–27.73** | **300K** | 6.17 GiB | 4,883 MiB |
+| Tintero 引擎 + IQ4_NL + served 缓存 | 7.04 | 4.1K | 16.42 GiB | 4,255 MiB |
+| llamAmpere + MAPLE-64exp（备选） | 30.07 | 16K | 4.51 GiB | 5,969 MiB |
+
+**Tintero 引擎这条在本机是"能跑但没意义"**：慢 4 倍、上下文小 75 倍。这不否定 #67 本身——它在 12 GB 卡上是 15.7 → 28.8 tok/s；问题纯粹是 6 GB 的显存结构（稠密 3.4 GiB + 预留）不给专家缓存留空间。
+
+#### 七、磁盘清理结果
+
+模型目录从 39.9 GiB 降到 **11.3 GiB**（累计释放约 45 GiB，含 E 盘其他清理），只保留三套 fastest 资产：
+
+| 文件 | 大小 | 用途 |
+|---|---:|---|
+| `drofn/Inkling-2-Mini-8GB-64K.gguf` | 6.17 GiB | 主力：Strata + DSpark，27 tok/s @ 300K |
+| `drofn/mtp.safetensors` | 0.59 GiB | DSpark 投机头 |
+| `maple/…MAPLE-64exp-Work…` | 4.51 GiB | 备选：llamAmpere，30.07 tok/s @ 16K |
+
+删除项及理由：`SQ-10.strata`（3.2 bpw 高保真但仅 12.4 tok/s，专家只上卡 524/3072）、`MAPLE-56exp`（被 64exp 全面压制）、`AD-IQ3_XXS`（门二不过）、三个 `dspark-*`/`mmproj`（引擎静默忽略）、两个 DFlash2（本卡 <24 GiB 被拒）、IQ4_NL（本节证否）。
+
+#### 八、下载可靠性补充（16.42 GiB 实测）
+
+- `hf-mirror.com` 单连接 0.27–0.67 MB/s；**24–32 线程可达 6–17 MB/s**，16.42 GiB 首轮 10624 s 完成 93%，补洞 89 s 收尾
+- **不能同时跑两个下载进程**：它们会互相覆盖同一个 `.state.json`，进度看起来会倒退（实测 775 → 400）。Git Bash 的 `pkill -f` **杀不掉 Windows 的 python 进程**，必须 `taskkill /PID`
+- 多次重启 + 双进程写入后，`sha256` 仍与 HF 一致（`cbdf3fa9…1af4`）——按偏移写入是安全的，坏的是进度记录
+- 单分片 60 次重试仍可能失败（实测 868/869），必须按"已完成分片数 < 总数"判断是否需要补跑
+
 ## 11. 参考
 
 ### 11.1 本仓库
