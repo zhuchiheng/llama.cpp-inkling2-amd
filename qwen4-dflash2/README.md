@@ -73,13 +73,22 @@ qwen4-dflash2\stop-qwen4-dflash2.bat 8091      :: 只杀监听该端口的进程
 ```bat
 llama-server.exe -m <model>.gguf --mmproj <mmproj>.gguf --alias qwen4-35b-a3b ^
   -c 409600 -ngl 99 -ncmoe 0 -fa on -ctk q8_0 -ctv q4_0 ^
-  -lm none -lzm auto -dev Vulkan1 ^
+  -lm none -lzm auto --cache-ram 0 --ctx-checkpoints 1 -dev Vulkan1 ^
   --spec-type draft-dflash2 --spec-draft-model dflash2-Qwen4-35B-A3B-Q8_0.gguf ^
-  --spec-draft-n-max 4 --host 127.0.0.1 --port 8091 -np 1 --jinja --metrics
+  --spec-draft-n-max 4 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 ^
+  --host 127.0.0.1 --port 8091 -np 1 --jinja --metrics
 ```
 
 `-lm none` 在这台机器上是最关键的一个参数（默认 mmap 会让大模型慢三倍）。`-lzm auto` 把 PLE 表
 留在磁盘，否则装不下。
+
+三个看起来无关、实际都是必需的参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--spec-draft-type-k q4_0 --spec-draft-type-v q4_0` | drafter 的 KV 默认是 f16。不量化时运行几十个请求后 dedicated 会从 23.9 GB 漂移到 23.19 GB、shared 涨到 2.01 GB（溢出），decode 掉到 15 tok/s。量化后稳定在 23.86 + 0.40 |
+| `--cache-ram 0` | 不预留 8 GB 的 prompt 状态缓存，把内存让给 engram 表的页缓存 |
+| `--ctx-checkpoints 1` | 上下文检查点每个 81.5 MiB，长会话下会累积 |
 
 ## 实测（greedy，单 slot，都跳过第一个冷请求）
 
@@ -103,23 +112,43 @@ llama-server.exe -m <model>.gguf --mmproj <mmproj>.gguf --alias qwen4-35b-a3b ^
 - 在**某一份**碰巧稳定的二进制上量的宽度扫描（仅供对照，不要照抄这个配置）：
   宽度 5 中位 137、宽度 6 中位 132、宽度 7 中位 127；接受率分别是 50–60% / 45–51% / 41–47%。
   也就是说宽度 5 最多只快 5%，而它会崩——不值得。
-- **上面 131 tok/s 是浅上下文（2K 左右）的数字**。深上下文下投机收益会消失，见下一节。
+- **上面 131 tok/s 是浅上下文（2K 左右）的数字**。深上下文见下面两节。
 
-## 深上下文下投机收益消失（93K 实测）
+## 深上下文（93K）实测：两个陷阱，一个修复
 
-同一条 93,423 token 的 prompt，`-c 409600 -ctk q8_0 -ctv q4_0`，greedy，跑 128 个 token：
+同一条 93,423 token 的 prompt，`-c 409600 -ctk q8_0 -ctv q4_0`，greedy，跑 128 个 token。
 
-| 配置 | prefill | decode | 接受率 |
+**修复后（draft KV 量化 + 内存卫生参数）的真实数字：**
+
+| 请求 | prefill | decode | 草稿接受率 |
 |---|---:|---:|---:|
-| 投机开启，宽度 4 | 1438 tok/s | **58.1 tok/s** | 45%（81/180） |
-| 投机关闭 | 926 tok/s | **59.3 tok/s** | — |
+| #1（页缓存冷） | 1359 tok/s | 64.7 | 43% |
+| #2 | 936 | 91.9 | 70% |
+| #3 | 936 | **109.8** | 88% |
 
-**在 93K 深度上，DFlash2 是打平的（58.1 vs 59.3）。** 原因是 DFlash drafter 每一步都要读目标模型
-5 层的上下文特征（`n_extract=5`），这份读取随上下文长度线性增长；而收益被接受率封顶。浅上下文时
-drafter 很便宜（+37%），到 90K 以上就基本被自己的开销吃掉。
+### 陷阱一：显存漂移
 
-这条对 agent 型工作负载很关键：dsh 这种会话一轮就到 90K+，所以**在 dsh 里看到的 tok/s 会是 ~59 而不是
-131**，这是预期行为，不是配置错误。
+drafter 的 KV 默认 f16。连续请求后进程的显存从 **23.94 GB dedicated + 0.40 shared** 漂移到
+**23.19 + 2.01 GB**——溢出到系统内存，decode 掉到 **15 tok/s**（此时接受率仍高达 88%，所以看接受率
+是发现不了的）。加 `--spec-draft-type-k q4_0 --spec-draft-type-v q4_0` 后稳定在 23.86 + 0.40。
+
+**排查方法**：`Get-Counter '\GPU Process Memory(*)\Shared Usage'` 看 shared 是否超过 ~0.5 GB。
+
+### 陷阱二：页缓存决定一切（本机最大噪声源）
+
+同一配置、同一 prompt，prefill 会在 **333–404**（冷）和 **936–2020**（热）之间跳，decode 跟着在
+**45** 和 **110** 之间跳。根因是内存：权重 28.87 GB + engram 表 10.7 GB = 39.6 GB，而机器只有
+27.8 GB 可用，engram 永远无法全量缓存，每次请求都要从磁盘补一部分。
+
+所以我早期记录的「93K 投机 58.1 vs 无投机 59.3，投机收益消失」是**冷缓存期的测量，结论不成立**——
+正确说法是：本机 93K 深度的 decode 在 45–110 之间摆动，取决于当时 engram 有多少落在页缓存里。
+
+### 测量协议（必须遵守）
+
+1. 启动后先跑**一次预热**（丢弃结果）
+2. 再连续跑 **5 次取中位**
+3. 比较两个配置时必须看 **prefill 数字是否同一量级**（它是最好的"缓存冷热"指示器）；prefill 差 3 倍
+   说明根本不在同一状态，数字不可比
 
 ### 不要在生产配置里加 `--log-file` + `-lv 4`
 
@@ -132,6 +161,40 @@ dsh 的 provider/model 配置里没有 temperature 字段，也就是它**不发
 （`--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05`）。实测把服务端默认降到 `--temp 0.3` 并不会提高
 接受率（93K 深度：0.3 时 32.9%，0.8 时 34.6%，greedy 45–48%），所以最终**没有采用温度覆盖**，
 保持默认。
+
+## engram/PLE 表无法搬出磁盘（两条硬证据）
+
+engram（`per_layer_token_embd.weight`，约 10.7 GB）是这台机器性能摆动的根源，但两条搬迁路径都被堵死：
+
+| 目标 | 结果 |
+|---|---|
+| 显存（`-ot per_layer_token_embd.weight=Vulkan1`） | **失败**：`failed to allocate Vulkan1 buffer of size 11520258048`。即使把其它权重全放 CPU（`-ncmoe 39 -c 131072`）也一样失败。`vulkaninfo` 显示驱动 `maxMemoryAllocationSize = 0x80000000`（**2 GB**），而 engram 要一次分配 11.52 GB |
+| 系统内存（`-ot ...=CPU -lzm off`） | 需要 10.7 GB 常驻，系统只剩 **10.6 GB**，差一点 |
+
+所以在这台机器上它只能留在磁盘（`-lzm auto`）。要真正稳定，只有三条路：换更小量化、把上下文降到
+131072 腾页缓存、或换 64 GB 内存的机器。
+
+## sparse（QSA 稀疏注意力）在 40K 上的实测
+
+Qwen4 只有 10 层是 full-attention，每层每 token 真正 attend 约 2048 个位置。Vulkan 后端有这条路径，
+门槛是量化 KV 时上下文 ≥ 32.8K。同一份 39,261 token prompt、各 3 次：
+
+| 配置 | prefill | decode | 接受率 |
+|---|---:|---:|---:|
+| sparse 开（默认） | **1972–2023 tok/s** | **120.6 / 131.6 / 131.6** | 88% |
+| `GGML_VK_FA_SPARSE_DISABLE=1` | 966–967 | 86.1 / 90.5 / 90.5 | 84–88% |
+
+**decode +45%、prefill +109%**，所以这个开关**必须保持默认开启**。93K 上的对比被页缓存噪声淹没，
+无法定论。
+
+## 已引入的上游修复：PR #33710
+
+`#31037` 之后 qwen4exp 的 `HC_POST_GATE` 融合失效（上游 issue #33711），Vulkan 每层多两次 dispatch。
+本仓库带上了 PR #33710 的补丁（3 文件 +54/−8）。作者在 R9700 走 Thunderbolt eGPU 的环境测得浅上下文
++3.1%、**长深度 +12.5%~17.3%**（80.7 → 93.4 tok/s）。
+
+**在本机没能验证**：本机噪声幅度（2 倍）远大于该收益（1.12 倍），冷/热缓存下两个构建都落在同一区间。
+所以它是作为**正确性修复**引入的，不声称本地提速。
 
 ## 已知问题：草稿宽度 ≥5 会段错误（隐性内存问题）
 
