@@ -47,8 +47,9 @@ if not errorlevel 1 (
 echo Starting Qwen4-35B-A3B + DFlash2 draft width %DRAFTN% on 127.0.0.1:%PORT% with %CTX% context ...
 start "qwen4-dflash2" "%BIN%" -m "%MODEL%" --mmproj "%MMPROJ%" --alias qwen4-35b-a3b ^
   -c %CTX% -ngl 99 -ncmoe 0 -fa on -ctk q8_0 -ctv q4_0 ^
-  -lm none -lzm auto -dev Vulkan1 ^
+  -lm none -lzm auto --cache-ram 0 --ctx-checkpoints 1 -dev Vulkan1 ^
   --spec-type draft-dflash2 --spec-draft-model "%DRAFTER%" --spec-draft-n-max %DRAFTN% ^
+  --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 ^
   --host 127.0.0.1 --port %PORT% -np 1 --jinja --metrics
 echo.
 echo   endpoint  http://127.0.0.1:%PORT%/v1
