@@ -22,13 +22,17 @@ rem in most builds; on one binary that happened to survive them the gain was onl
 rem 5%. See README.md: the crash is layout dependent, so do not treat 5-7 as usable
 rem even if a particular build does not crash.
 rem Usage: start-qwen4-dflash2.bat [ctx] [port] [draft-n]
+rem NOTE: build-dbg2 is a RELWITHDEBINFO build on purpose. A Release build of the same source
+rem segfaults on /v1/chat/completions requests that carry `tools` (the model's own jinja template),
+rem while this build does not. See README for the details and for the crash handler in
+rem tools/server/main.cpp (env-gated by Q4_CRASH_HANDLER).
 setlocal
 
 if "%1"=="" (set "CTX=409600") else (set "CTX=%1")
 if "%2"=="" (set "PORT=8091") else (set "PORT=%2")
 if "%3"=="" (set "DRAFTN=4") else (set "DRAFTN=%3")
 
-set "BIN=D:\software\llamacpp-main\build-dflash2\bin\llama-server.exe"
+set "BIN=D:\software\llamacpp-main\build-dbg2\bin\llama-server.exe"
 set "MODEL=D:\software\llama_cpp\model\qwen4\iq4xs\Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf"
 set "MMPROJ=D:\software\llama_cpp\model\qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf"
 set "DRAFTER=D:\software\llama_cpp\model\qwen4\dflash2-Qwen4-35B-A3B-Q8_0.gguf"
