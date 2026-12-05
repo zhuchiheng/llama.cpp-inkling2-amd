@@ -3,10 +3,11 @@
 本目录是本机（Windows + Vulkan）跑 Qwen4-35B-A3B 的一份可复现记录：把 Qwen4 专用的
 DFlash2 drafter 接到 llama.cpp 上，同时保住 400K 上下文。
 
-- 结论：**409600 上下文，decode 130 tok/s，140K 深度处 85.5 tok/s**；同配置不开投机的基线是 95 / 62.7。
+- 结论：**409600 上下文，decode 约 131 tok/s**；同配置不开投机的基线是 95。
 - 上游基线：`ggml-org/llama.cpp` `7a7142b`（build 177）。
 - 分支 `qwen4-dflash2` 只比上游多一个 commit（把 layer input 从 `hc_stream_mean` 换成
   `attn_mix.cur`），其余全部是默认行为。
+- **草稿宽度只能用 4**，原因见「已知问题」，那里有完整的排除记录。
 
 ## 为什么会有这个补丁
 
@@ -34,17 +35,21 @@ upstream 的修法来自 [winjw7/llama.cpp eba0494f](https://github.com/winjw7/l
 
 ## 构建
 
+用 `RelWithDebInfo`：性能与 Release 相同，但会生成 PDB，出问题能抓着栈看（这份记录的崩溃调查
+就是靠它排除了一大半方向）。
+
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 cd /d <repo>
-cmake -S . -B build-dflash2 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B build-dflash2 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
   -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_LLAMAFILE=ON -DGGML_CPU_REPACK=ON ^
   -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=ON ^
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_CURL=OFF
-cmake --build build-dflash2 --target llama-server llama-cli llama-bench -j 8
+cmake --build build-dflash2 --target llama-server -j 8
 ```
 
 单独开 `build-dflash2` 而不是复用已有构建目录：一边跑着服务时 `llama-server.exe` 被锁，链接会失败。
+注意换 `CMAKE_BUILD_TYPE` 时必须清空构建目录，否则 ninja 会复用旧目标文件，等于没换。
 
 ## drafter
 
@@ -76,15 +81,15 @@ llama-server.exe -m <model>.gguf --mmproj <mmproj>.gguf --alias qwen4-35b-a3b ^
 `-lm none` 在这台机器上是最关键的一个参数（默认 mmap 会让大模型慢三倍）。`-lzm auto` 把 PLE 表
 留在磁盘，否则装不下。
 
-## 实测（greedy，单 slot，每次请求前后都热过）
+## 实测（greedy，单 slot，都跳过第一个冷请求）
 
 | 配置 | 上下文 | 短上下文 decode | 140K 深度 decode | 108K prompt prefill | dedicated VRAM |
 |---|---:|---:|---:|---:|---:|
 | 无 drafter，q8_0 K + q4_0 V | 409600 | 91.4 / 94.6 / 97.3（中位 95） | 62.7 | 740 tok/s | ~23.4 GB |
-| **drafter 宽度 4，q8_0 K + q4_0 V** | **409600** | **124.8 / 130.1 / 138.1（中位 130）** | **85.5** | 739 tok/s | **23.78 GB** |
+| **drafter 宽度 4，q8_0 K + q4_0 V** | **409600** | 129.2 / 135.8 / 125.8 / 130.7 / 131.2（中位 131） | 85.5 | 739 tok/s | **23.78 GB** |
 | drafter 宽度 4，q8_0 K + q8_0 V | 229376 | 125.1 / 127.6 / 144.1 / 137.0 | 未测 | 未测 | 23.24 GB |
 | 无 drafter，q8_0 K + q8_0 V | 262144 | 96.8 / 97.5 / 99.7 | 未测 | 未测 | 22.67 GB |
-| drafter 宽度 4，q8_0 K + q8_0 V | 262144 | 22.5（崩到系统内存） | — | — | 23.65 GB |
+| drafter 宽度 4，q8_0 K + q8_0 V | 262144 | 22.5（掉到系统内存） | — | — | 23.65 GB |
 
 要点：
 
@@ -93,27 +98,39 @@ llama-server.exe -m <model>.gguf --mmproj <mmproj>.gguf --alias qwen4-35b-a3b ^
   只有 23.65 GB、shared 也只涨到 0.36 GB，但 decode 掉到 22 tok/s —— WDDM 在搬页面，计数器看不出来。
 - **投机只帮 decode，不拖 prefill**：108K prompt 的 prefill 是 739 vs 740 tok/s。
 - 第一个请求永远是冷的（实测 31–46 tok/s），别拿它当结论。
+- 在**某一份**碰巧稳定的二进制上量的宽度扫描（仅供对照，不要照抄这个配置）：
+  宽度 5 中位 137、宽度 6 中位 132、宽度 7 中位 127；接受率分别是 50–60% / 45–51% / 41–47%。
+  也就是说宽度 5 最多只快 5%，而它会崩——不值得。
 
-## 已知问题：草稿宽度只能到 4
+## 已知问题：草稿宽度 ≥5 会段错误（隐性内存问题）
 
-| 宽度 | 打了补丁 | 未打补丁 |
-|---:|---|---|
-| 4 | 稳定（连跑 6 个请求） | 稳定 |
-| 5 | **第一个请求即段错误** | 稳定（100.5 / 123.4 / 117.0 / 135.2） |
-| 6 | **第一个请求即段错误** | 未测 |
-| 7 | **第三个请求段错误**（崩前 122.8 / 125.3） | 稳定（94.6 / 102.4 / 98.2 / 119.1 / 120.9） |
+现象：宽度 5 或 6，第一个请求就段错误；宽度 7 在第 3 个请求崩；宽度 4 从没崩过。
 
-已经排除的两个猜测：
+| 二进制 | 宽度 4 | 宽度 5 | 宽度 6 | 宽度 7 |
+|---:|---|---|---|---|
+| Release（`/O2`） | 稳定（6 请求） | 首请求崩 | 首请求崩 | 第 3 请求崩 |
+| RelWithDebInfo + 崩溃处理器 | 稳定 | 稳定（11 请求） | 稳定（6 请求） | 稳定（6 请求） |
+| RelWithDebInfo（干净重编） | 稳定（5 请求，400K） | 首请求崩 | 未测 | 未测 |
 
-- 不是「把 Vulkan 融合算子（`fused_dsv4_hc_pre`）的输出当 layer input」：强制关掉融合，
-  宽度 5 照样崩。
-- 不是「中间张量非连续」：输出前先 `ggml_cont` 复制一份，照样崩。
+**同一份源码、同一套 CMake 选项，只因为多链了一个 dbghelp / 多了 `/Zi`，行为就不同** —— 这说明不是
+确定性越界，而是布局相关的隐性内存破坏。所以即使某份二进制上宽度 5 能跑，也不要拿去当生产配置。
 
-已确认：未打补丁时宽度 5/7 稳定，所以**这个补丁是触发点**；只有 verify 批 ≥6（即宽度 ≥5）才崩；
-崩溃固定在 `launch_slot_` 之后，没有任何断言输出。目前没抓到栈（本机无 cdb/gdb，procdump
-拿到的是加载期那个正常的 `runtime_error`）。
+崩溃调查已经排除的方向（都是实测，不是推测）：
 
-**但这个 bug 不挡路**：宽度 4 本来就是实测最快的（131–144），宽度 7 只有 122–125。
+- **不是**草稿 token 越界：`[probe] drafted: 40 1910 25 353 1910`，全在 `n_vocab=248320` 内。
+- **不是**图构建或内存分配：`[ubatch] n_tokens=6` → `graph ready` → `inputs set` 三行都打印了。
+- **崩在 Vulkan 执行阶段**：`inputs set` 之后、`graph_compute returned` 之前就是最后一行；
+  同一次请求里 drafter 自己的 6-token 批（nodes=692）正常返回 0。
+- **不是**融合算子：`resolve()` 会把 `fused_dsv4_hc_pre` 重新置 true，所以第一次探针无效；
+  改到 `build_hc_mix` 里强制走非融合分支后，照样崩。
+- **不是**中间张量非连续：输出前先 `ggml_cont` 复制一份，照样崩。
+- **不是**校验层能看见的越界：开 `GGML_VULKAN_VALIDATE=ON` + `VK_LAYER_KHRONOS_validation`，
+  全程没有任何内存类 VUID，服务照崩。
+- 最后一个被调度的节点：`hc_mixed-3 DSV4_HC_PRE` → `indexer_k_raw-3 MUL_MAT`（Vulkan 异步批执行，
+  真实越界可能来自更早的算子）。
+
+下一步要真正定位，需要能抓栈的调试器（本机只有 `llvm-symbolizer`/`llvm-pdbutil`，没有 `cdb`/`gdb`），
+或者用 `GGML_VULKAN_CHECK_RESULTS=ON` 逐算子比对 CPU 参考值。
 
 ## 质量抽查
 
