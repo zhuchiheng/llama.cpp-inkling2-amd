@@ -97,6 +97,8 @@ llama-server.exe -m <model>.gguf --mmproj <mmproj>.gguf --alias qwen4-35b-a3b ^
   150K token 的 q8_0 V 又要约 1.1 GB，两样一起就过 24 GB。q8_0 V 在 256K + drafter 时 dedicated
   只有 23.65 GB、shared 也只涨到 0.36 GB，但 decode 掉到 22 tok/s —— WDDM 在搬页面，计数器看不出来。
 - **投机只帮 decode，不拖 prefill**：108K prompt 的 prefill 是 739 vs 740 tok/s。
+- 深上下文的**绝对值波动很大**：同一个 93K 提示，投机 58.1 / 无投机 59.3；而更早的 140K 提示曾测到
+  85.5。所以同类比较必须在同一时段内做 A/B，别拿几小时前的绝对数对照。
 - 第一个请求永远是冷的（实测 31–46 tok/s），别拿它当结论。
 - 在**某一份**碰巧稳定的二进制上量的宽度扫描（仅供对照，不要照抄这个配置）：
   宽度 5 中位 137、宽度 6 中位 132、宽度 7 中位 127；接受率分别是 50–60% / 45–51% / 41–47%。
